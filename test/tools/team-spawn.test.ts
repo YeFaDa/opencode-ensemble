@@ -846,7 +846,10 @@ describe("team_spawn — agent mode enforcement", () => {
       { permission: "edit", pattern: "/tmp/worktree-ensemble-test-project-my-team#t1-builder/**", action: "allow" },
       { permission: "edit", pattern: "*", action: "allow" },
       { permission: "bash", pattern: "*", action: "allow" },
-      ...TEAM_TOOL_PERMISSIONS,
+      ...TEAM_TOOL_PERMISSIONS.slice(0, -1),
+      { permission: "team_spawn", pattern: "*", action: "allow" },
+      { permission: "team_shutdown", pattern: "*", action: "allow" },
+      TEAM_TOOL_PERMISSIONS[TEAM_TOOL_PERMISSIONS.length - 1]!,
     ])
   })
 

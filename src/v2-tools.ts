@@ -109,6 +109,7 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
           claim_task: str("Task ID to auto-claim for this teammate (optional)"),
           worktree: bool("Create a git worktree for file isolation (default: true, set false for read-only agents)", true),
           plan_approval: bool("Require teammate to send a plan for approval before writing files (default: false)", false),
+          helper: bool("Spawn a scoped read-only/shared-dir helper inside your nuclear family (workers may pass helper: true).", false),
         },
         required: ["name", "prompt"],
         additionalProperties: false,
@@ -120,6 +121,8 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
       name: "team_message",
       description:
         "Send a message to a specific teammate or to the lead. Use 'lead' to message the team lead. " +
+        "Pass immediate: true to steer a busy recipient mid-turn instead of queueing. " +
+        "Public messages post to the shared Swarm Board and route @mentions automatically. " +
         "Lead only: pass 'model' (provider/model) to update a teammate's model in-place.",
       input: {
         type: "object",
@@ -130,6 +133,8 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
           reject: str("Reject a teammate's plan with reason (only when recipient has plan_approval='pending')"),
           force: bool("Lead only. Re-activate a teammate who already reported task completion.", false),
           model: str("Lead only: update the recipient teammate's model in-place, in 'provider/model' format."),
+          immediate: bool("Steer a busy recipient immediately mid-turn instead of waiting for idle.", false),
+          visibility: { type: "string", enum: ["public", "direct"], description: "Swarm Board visibility: 'public' (default) or 'direct' (private)." },
         },
         required: ["to"],
         additionalProperties: false,
@@ -143,10 +148,13 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
 
     editor.add({
       name: "team_broadcast",
-      description: "Send a message to all teammates and the lead (excluding yourself).",
+      description: "Send a message to all teammates and the lead (excluding yourself). Pass immediate: true to steer busy recipients.",
       input: {
         type: "object",
-        properties: { text: str("Message content (max 10KB)") },
+        properties: {
+          text: str("Message content (max 10KB)"),
+          immediate: bool("Steer busy recipients immediately mid-turn.", false),
+        },
         required: ["text"],
         additionalProperties: false,
       },
@@ -241,10 +249,16 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
     editor.add({
       name: "team_results",
       description:
-        "Retrieve full message content from teammates. Returns unread messages and marks them as read. Use this after receiving a truncated message notification.",
+        "Retrieve full message content from teammates or fetch Swarm Board entries by pointer (`seq` or `since_seq`). " +
+        "Without `seq`/`since_seq`, returns unread inbox messages and marks them as read.",
       input: {
         type: "object",
-        properties: { from: str("Filter messages by sender name (optional, returns all if omitted)") },
+        properties: {
+          from: str("Filter messages by sender name (optional, returns all if omitted)"),
+          seq: { type: "number", description: "Fetch a specific Swarm Board message by its #seq pointer without draining unread inbox." },
+          since_seq: { type: "number", description: "Fetch public Swarm Board messages with seq > since_seq." },
+          limit: { type: "number", description: "Max board messages to return for since_seq (1-50, default 20)." },
+        },
         additionalProperties: false,
       },
       execute: run(executeTeamResults),

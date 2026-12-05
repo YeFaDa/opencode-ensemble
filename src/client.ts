@@ -28,6 +28,19 @@ interface RawClient {
   experimental: { workspace: { create: SdkMethod; remove: SdkMethod; list: SdkMethod } }
 }
 
+/** Wrap V1 session.promptAsync, stripping V2-only `delivery` field before forwarding. */
+function throwingPromptAsync(fn: SdkMethod): SdkMethod {
+  const wrapped = throwing(fn)
+  return async (...args: unknown[]) => {
+    const first = args[0]
+    if (first && typeof first === "object" && "delivery" in first) {
+      const { delivery: _delivery, ...rest } = first as Record<string, unknown>
+      return wrapped(rest, ...args.slice(1))
+    }
+    return wrapped(...args)
+  }
+}
+
 /**
  * Wraps a raw v2 SDK client so that methods throw on error responses
  * instead of returning { error }. This makes existing try/catch blocks work.
@@ -37,7 +50,7 @@ export function wrapThrowingClient(raw: unknown): PluginClient {
   return {
     session: {
       create: throwing(r.session.create.bind(r.session)),
-      promptAsync: throwing(r.session.promptAsync.bind(r.session)),
+      promptAsync: throwingPromptAsync(r.session.promptAsync.bind(r.session)),
       abort: throwing(r.session.abort.bind(r.session)),
       status: throwing(r.session.status.bind(r.session)),
       messages: throwing(r.session.messages.bind(r.session)),

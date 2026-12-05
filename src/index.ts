@@ -21,7 +21,7 @@ import { findTeamBySession } from "./types"
 import { loadConfig } from "./config"
 import { ProgressTracker } from "./progress"
 import { ActivityBuffer, recordFromV2Event, recordFromToolBefore, recordFromToolAfter } from "./activity"
-import { startDashboard } from "./dashboard"
+import { startDashboard, type DashboardServer } from "./dashboard"
 import { executeTeamCreate } from "./tools/team-create"
 import { executeTeamSpawn } from "./tools/team-spawn"
 import { executeTeamMessage } from "./tools/team-message"
@@ -78,7 +78,20 @@ const plugin: Plugin = async (input) => {
   const rawClient = new OpencodeClient({ client: pluginTransport })
   initLog(rawClient)
   const client = wrapThrowingClient(rawClient)
-  const deps: ToolDeps = { db, registry, tracker, purgeApprovals, client, directory: input.directory, config, progressTracker }
+  let dashboard: DashboardServer | null = null
+  const deps: ToolDeps = {
+    db,
+    registry,
+    tracker,
+    purgeApprovals,
+    client,
+    directory: input.directory,
+    config,
+    progressTracker,
+    onBoardEvent: (event) => {
+      dashboard?.emitBoardEvent(event)
+    },
+  }
 
   // Recovery only runs for the main project instance — NOT for teammate worktree instances.
   // Worktree instances are created during session.create. Running recovery there makes HTTP
@@ -134,7 +147,15 @@ const plugin: Plugin = async (input) => {
 
     // Start dashboard server (main instance only, not worktree instances)
     if (config.dashboardPort !== 0) {
-      startDashboard(db, config.dashboardPort, { activityBuffer, client, host: config.dashboardHost }).catch((err) => {
+      startDashboard(db, config.dashboardPort, {
+        activityBuffer,
+        client,
+        host: config.dashboardHost,
+        registry,
+        config,
+      }).then((srv) => {
+        dashboard = srv
+      }).catch((err) => {
         log(`init:dashboard:failed err=${err instanceof Error ? err.message : String(err)}`)
       })
     }
@@ -443,6 +464,7 @@ const plugin: Plugin = async (input) => {
           claim_task: tool.schema.string().optional().describe("Task ID to auto-claim for this teammate (optional)"),
           worktree: tool.schema.boolean().default(true).describe("Create a git worktree for file isolation (default: true, set false for read-only agents)"),
           plan_approval: tool.schema.boolean().default(false).describe("Require teammate to send a plan for approval before writing files (default: false)"),
+          helper: tool.schema.boolean().optional().describe("Spawn a scoped helper inside your nuclear family (top-level workers may pass helper: true)."),
         },
         async execute(args, ctx) {
           const result = await executeTeamSpawn(deps, args, ctx.sessionID)
@@ -453,6 +475,8 @@ const plugin: Plugin = async (input) => {
 
       team_message: tool({
         description: "Send a message to a specific teammate or to the lead. Use 'lead' to message the team lead. " +
+          "Pass immediate: true to steer a busy recipient mid-turn instead of queueing. " +
+          "Public messages post to the shared Swarm Board and route @mentions automatically. " +
           "Lead only: pass 'model' (provider/model) to update a teammate's model in-place — it applies on their next turn. " +
           "When updating a model, 'text' is optional; omit it to change the model without sending a message.",
         args: {
@@ -462,6 +486,8 @@ const plugin: Plugin = async (input) => {
           reject: tool.schema.string().optional().describe("Reject a teammate's plan with reason (only when recipient has plan_approval='pending')"),
           force: tool.schema.boolean().optional().describe("Lead only. Re-activate a teammate who already reported task completion (normally their session won't be woken again). Use for legitimate follow-on work — e.g. the next round of a multi-round debate — not for courtesy replies."),
           model: tool.schema.string().optional().describe("Lead only: update the recipient teammate's model in-place, in 'provider/model' format (e.g. 'anthropic/claude-sonnet')."),
+          immediate: tool.schema.boolean().optional().describe("Steer a busy recipient immediately mid-turn instead of waiting for idle."),
+          visibility: tool.schema.enum(["public", "direct"]).optional().describe("Swarm Board visibility: 'public' (default) or 'direct' (private)."),
         },
         async execute(args, ctx) {
           const result = await executeTeamMessage(deps, args, ctx.sessionID)
@@ -475,9 +501,10 @@ const plugin: Plugin = async (input) => {
       }),
 
       team_broadcast: tool({
-        description: "Send a message to all teammates and the lead (excluding yourself).",
+        description: "Send a message to all teammates and the lead (excluding yourself). Pass immediate: true to steer busy recipients.",
         args: {
           text: tool.schema.string().describe("Message content (max 10KB)"),
+          immediate: tool.schema.boolean().optional().describe("Steer busy recipients immediately mid-turn."),
         },
         async execute(args, ctx) {
           const result = await executeTeamBroadcast(deps, args, ctx.sessionID)
@@ -547,13 +574,17 @@ const plugin: Plugin = async (input) => {
       }),
 
       team_results: tool({
-        description: "Retrieve full message content from teammates. Returns unread messages and marks them as read. Use this after receiving a truncated message notification.",
+        description: "Retrieve full message content from teammates or fetch Swarm Board entries by pointer (`seq` or `since_seq`). " +
+          "Without `seq`/`since_seq`, returns unread inbox messages and marks them as read.",
         args: {
           from: tool.schema.string().optional().describe("Filter messages by sender name (optional, returns all if omitted)"),
+          seq: tool.schema.number().int().optional().describe("Fetch a specific Swarm Board message by its #seq pointer without draining unread inbox."),
+          since_seq: tool.schema.number().int().optional().describe("Fetch public Swarm Board messages with seq > since_seq."),
+          limit: tool.schema.number().int().optional().describe("Max board messages to return for since_seq (1-50, default 20)."),
         },
         async execute(args, ctx) {
           const result = await executeTeamResults(deps, args, ctx.sessionID)
-          ctx.metadata({ title: `Results${args.from ? ` from ${args.from}` : ""}` })
+          ctx.metadata({ title: args.seq ? `Board #${args.seq}` : `Results${args.from ? ` from ${args.from}` : ""}` })
           return result
         },
       }),

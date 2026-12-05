@@ -111,4 +111,44 @@ describe("team_results", () => {
     await expect(executeTeamResults(deps, {}, "random-sess"))
       .rejects.toThrow("not in a team")
   })
+
+  test("seq fetches a single public board entry by pointer without draining unread inbox", async () => {
+    const id1 = sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "full report A", visibility: "public" })
+    sendMessage(deps.db, { teamId: "t1", from: "bob", to: "lead", content: "unread inbox B", visibility: "public" })
+
+    const res = await executeTeamResults(deps, { seq: 1 }, "sess-bob")
+    expect(res).toContain("Board #1")
+    expect(res).toContain("full report A")
+
+    // Lead's unread flag on id1 must remain untouched
+    const row = deps.db.query("SELECT read FROM team_message WHERE id = ?").get(id1) as { read: number }
+    expect(row.read).toBe(0)
+  })
+
+  test("seq blocks private direct messages addressed to other members", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "private secret", visibility: "direct" })
+    await expect(executeTeamResults(deps, { seq: 1 }, "sess-bob"))
+      .rejects.toThrow("not found or not accessible")
+  })
+
+  test("seq validates positive integer", async () => {
+    await expect(executeTeamResults(deps, { seq: 0 }, "lead-sess"))
+      .rejects.toThrow("positive integer")
+  })
+
+  test("since_seq fetches public board entries after cursor and advances caller cursor", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "bob", content: "msg 1", visibility: "public" })
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "msg 2", visibility: "public" })
+    sendMessage(deps.db, { teamId: "t1", from: "bob", to: "lead", content: "msg 3", visibility: "public" })
+
+    const res = await executeTeamResults(deps, { since_seq: 1, limit: 10 }, "sess-bob")
+    expect(res).not.toContain("msg 1")
+    expect(res).toContain("Board #2")
+    expect(res).toContain("msg 2")
+    expect(res).toContain("Board #3")
+    expect(res).toContain("msg 3")
+
+    const cursor = deps.db.query("SELECT last_board_seq FROM team_member WHERE team_id = 't1' AND name = 'bob'").get() as { last_board_seq: number }
+    expect(cursor.last_board_seq).toBe(3)
+  })
 })

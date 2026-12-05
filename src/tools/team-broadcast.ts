@@ -1,29 +1,42 @@
 import type { ToolDeps } from "../types"
 import { requireTeamMember } from "./shared"
-import { broadcastMessage, markDelivered, hasReportedCompletion } from "../messaging"
+import { broadcastBoardMessage, markDelivered, hasReportedCompletion } from "../messaging"
 import { getSessionSelection } from "../member-model"
 import { log } from "../log"
+import { extractMentions, advanceBoardCursor, makeBoardPreview } from "../board"
+import { filterBroadcastTargets, getMemberParent } from "../family"
 
 /**
  * Execute the team_broadcast tool. Sends a message to all team members + lead (excluding sender).
+ * Supports `immediate: true` to steer busy recipients mid-turn on V2 hosts.
+ * Scoped helpers broadcast only within their nuclear family and stay off the global Swarm Board.
  */
 export async function executeTeamBroadcast(
   deps: ToolDeps,
-  args: { text: string },
+  args: { text: string; immediate?: boolean },
   sessionId: string,
 ): Promise<string> {
   const teamInfo = requireTeamMember(deps, sessionId)
 
   const senderName = teamInfo.role === "lead" ? "lead" : (teamInfo.memberName ?? "unknown")
+  const senderParent = getMemberParent(deps.db, teamInfo.teamId, senderName)
+  const visibility = senderParent !== null ? "direct" : "public"
+  const members = deps.registry.listByTeam(teamInfo.teamId)
+  const mentions = extractMentions(args.text, members.map((m) => m.memberName))
 
-  const msgId = broadcastMessage(deps.db, {
+  const { id: msgId, seq } = broadcastBoardMessage(deps.db, {
     teamId: teamInfo.teamId,
     from: senderName,
     content: args.text,
+    visibility,
+    mentions,
   })
+  if (visibility === "public") {
+    deps.onBoardEvent?.({ teamId: teamInfo.teamId, seq, from: senderName, to: null, preview: makeBoardPreview(args.text) })
+  }
 
   // Collect all recipient session IDs (excluding sender)
-  const recipients: Array<{ name: string; sessionId: string }> = []
+  const rawRecipients: Array<{ name: string; sessionId: string }> = []
 
   // Add lead if sender is not lead. Resolve from the DB fresh: the team may
   // have been archived since requireTeamMember() ran.
@@ -32,7 +45,7 @@ export async function executeTeamBroadcast(
     const leadSession = deps.db.query("SELECT lead_session_id FROM team WHERE id = ? AND status = 'active'")
       .get(teamInfo.teamId) as { lead_session_id: string } | null
     if (leadSession?.lead_session_id) {
-      recipients.push({ name: "lead", sessionId: leadSession.lead_session_id })
+      rawRecipients.push({ name: "lead", sessionId: leadSession.lead_session_id })
       // V1 broadcasts are normal user turns; preserve the lead's agent/model (#37).
       if (!deps.client.agent) {
         leadSelection = await getSessionSelection(deps.client, leadSession.lead_session_id).catch(() => ({}))
@@ -41,12 +54,13 @@ export async function executeTeamBroadcast(
   }
 
   // Add all members except sender
-  const members = deps.registry.listByTeam(teamInfo.teamId)
   for (const member of members) {
     if (member.sessionId !== sessionId) {
-      recipients.push({ name: member.memberName, sessionId: member.sessionId })
+      rawRecipients.push({ name: member.memberName, sessionId: member.sessionId })
     }
   }
+
+  const recipients = filterBroadcastTargets(deps.db, teamInfo.teamId, senderName, rawRecipients)
 
   // Fire-and-forget: deliver to all recipients. Message is already persisted in DB.
   // Skip completed teammates to prevent re-waking them (issue #3).
@@ -64,9 +78,24 @@ export async function executeTeamBroadcast(
         continue
       }
     }
+
+    let shouldSteer = false
+    if (recipient.name === "lead") {
+      shouldSteer = args.immediate === true || mentions.includes("lead")
+    } else {
+      const row = deps.db.query("SELECT status FROM team_member WHERE team_id = ? AND name = ?")
+        .get(teamInfo.teamId, recipient.name) as { status: string } | null
+      shouldSteer = args.immediate === true || (args.immediate !== false && deps.config.immediateDelivery && row?.status === "busy")
+    }
+
+    if (deps.config.swarmBoard !== false) {
+      advanceBoardCursor(deps.db, teamInfo.teamId, recipient.name, seq)
+    }
+
     deps.client.session.promptAsync({
       sessionID: recipient.sessionId,
       parts: [{ type: "text", text: `[Team broadcast from ${senderName}]: ${args.text}` }],
+      ...(shouldSteer ? { delivery: "steer" as const } : {}),
       ...(recipient.name === "lead" && leadSelection.agent ? { agent: leadSelection.agent } : {}),
       ...(recipient.name === "lead" && leadSelection.model ? { model: leadSelection.model } : {}),
     }).then(() => {

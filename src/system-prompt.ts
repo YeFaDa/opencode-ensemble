@@ -2,6 +2,8 @@ import type { Database } from "./db"
 import { markDelivered } from "./messaging"
 import { parseTaskResult, formatTaskResult } from "./result-parser"
 import type { EnsembleConfig } from "./config"
+import { getBoardDelta, formatBoardDelta, advanceBoardCursor } from "./board"
+import { getActivePlaybook, formatPlaybookPrompt } from "./playbook"
 
 /** Truncate a string to maxLen chars, appending "..." if truncated. */
 function truncate(s: string, maxLen: number): string {
@@ -22,7 +24,7 @@ const STATUS_DISPLAY: Record<string, string> = {
  * Includes team name, member statuses, task counts, and anti-polling guidance.
  */
 export function buildLeadSystemPrompt(db: Database, teamId: string, config?: Required<EnsembleConfig>): string {
-  const team = db.query("SELECT name FROM team WHERE id = ?").get(teamId) as { name: string } | null
+  const team = db.query("SELECT name, project_id FROM team WHERE id = ?").get(teamId) as { name: string; project_id: string } | null
   if (!team) return ""
 
   const members = db.query("SELECT name, status FROM team_member WHERE team_id = ?").all(teamId) as Array<{ name: string; status: string }>
@@ -159,6 +161,8 @@ export function buildLeadSystemPrompt(db: Database, teamId: string, config?: Req
     "Teammates work asynchronously and message you when done.",
     "Do NOT poll team_status or team_tasks_list repeatedly — wait for messages.",
     "When woken about new team messages, call team_results to read them.",
+    "Act as a lightweight Swarm Router & integrator: only spawn teammates for genuinely parallel, isolated, or read-only-vs-write slices rather than serial handoffs.",
+    "Pass immediate: true on team_message to steer a running teammate mid-turn when requirements or blockers change.",
     "After spawning all teammates, tell the user what you've set up and wait.",
     "When all teammates finish, summarize results and suggest next steps.",
     "",
@@ -177,6 +181,13 @@ export function buildLeadSystemPrompt(db: Database, teamId: string, config?: Req
     "The question must include the exact approval and denial option labels shown in the preview.",
     "Only if the user selects that exact approval option, call team_cleanup again with the same purge value, confirm_purge: true, and the confirm_token from the preview.",
   )
+
+  if (teamStateMode !== "off" && team.project_id) {
+    const playbookText = formatPlaybookPrompt(getActivePlaybook(db, team.project_id))
+    if (playbookText) {
+      lines.push("", playbookText)
+    }
+  }
 
   return lines.join("\n")
 }
@@ -223,6 +234,17 @@ export function buildTeammateSystemPrompt(
       lines.push("", `Unread messages: ${pendingMessages.length} — use team_results to read them.`)
     }
     for (const msg of pendingMessages) markDelivered(db, msg.id)
+  }
+
+  if (teamStateMode === "full" && config?.swarmBoard !== false) {
+    const excludeIds = pendingMessages.map((m) => m.id)
+    const delta = getBoardDelta(db, teamId, memberName, { excludeIds })
+    const deltaText = formatBoardDelta(delta)
+    if (deltaText) {
+      lines.push("", deltaText)
+      const maxSeq = delta.reduce((acc, entry) => Math.max(acc, entry.seq), 0)
+      advanceBoardCursor(db, teamId, memberName, maxSeq)
+    }
   }
 
   return lines.join("\n")

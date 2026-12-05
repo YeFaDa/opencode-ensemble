@@ -126,6 +126,28 @@ describe("wakeLeadIfPending (issues #48, #57)", () => {
     expect(wakes(deps)).toHaveLength(1)
   })
 
+  test("immediate steers a busy lead with delivery='steer' and inline message previews", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "Found race condition in checkout.ts" })
+    deps.db.run("UPDATE team SET lead_status = 'busy' WHERE id = 't1'")
+
+    const sent = await wakeLeadIfPending(deps.client, deps.db, "t1", { immediate: true })
+    expect(sent).toBe(true)
+
+    const calls = wakes(deps) as Array<{ sessionID: string; parts: Array<{ text: string }>; synthetic?: boolean; delivery?: string }>
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.delivery).toBe("steer")
+    expect(calls[0]!.parts[0]!.text).toContain("Found race condition in checkout.ts")
+  })
+
+  test("immediate still skips archived teams (#48)", async () => {
+    sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "urgent" })
+    deps.db.run("UPDATE team SET status = 'archived' WHERE id = 't1'")
+
+    const sent = await wakeLeadIfPending(deps.client, deps.db, "t1", { immediate: true })
+    expect(sent).toBe(false)
+    expect(wakes(deps)).toHaveLength(0)
+  })
+
   test("coalesces concurrent wakes into one", async () => {
     sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "one" })
     sendMessage(deps.db, { teamId: "t1", from: "alice", to: "lead", content: "two" })

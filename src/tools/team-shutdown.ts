@@ -1,5 +1,5 @@
 import type { ToolDeps } from "../types"
-import { requireLead, checkWorktreeDirty, countBranchCommits } from "./shared"
+import { requireTeamMember, checkWorktreeDirty, countBranchCommits } from "./shared"
 import type { IsDirtyFn, CommitCountFn } from "./shared"
 import { getTeamResourceParts, preserveBranch, preservedBranchName } from "./merge-helper"
 import type { PreserveBranchFn } from "./merge-helper"
@@ -20,11 +20,18 @@ export async function executeTeamShutdown(
   preserve: PreserveBranchFn = preserveBranch,
   commitCount: CommitCountFn = countBranchCommits,
 ): Promise<string> {
-  const teamInfo = requireLead(deps, sessionId)
+  const caller = requireTeamMember(deps, sessionId)
+  const teamInfo = { teamId: caller.teamId, teamName: caller.teamName }
 
-  const member = deps.db.query("SELECT session_id, status, worktree_branch, worktree_dir FROM team_member WHERE team_id = ? AND name = ?")
-    .get(teamInfo.teamId, args.member) as { session_id: string; status: string; worktree_branch: string | null; worktree_dir: string | null } | null
-  if (!member) throw new Error(`Teammate "${args.member}" not found in team "${teamInfo.teamName}"`)
+  const member = deps.db.query("SELECT session_id, status, worktree_branch, worktree_dir, parent_member FROM team_member WHERE team_id = ? AND name = ?")
+    .get(teamInfo.teamId, args.member) as { session_id: string; status: string; worktree_branch: string | null; worktree_dir: string | null; parent_member: string | null } | null
+  if (!member) {
+    if (caller.role !== "lead") throw new Error("Only the team lead can use this tool.")
+    throw new Error(`Teammate "${args.member}" not found in team "${teamInfo.teamName}"`)
+  }
+  if (caller.role !== "lead" && member.parent_member !== caller.memberName) {
+    throw new Error("Only the team lead can use this tool.")
+  }
   if (member.status === "shutdown") throw new Error(`Teammate "${args.member}" is already shut down`)
 
   const force = args.force ?? false

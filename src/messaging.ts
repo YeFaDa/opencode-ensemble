@@ -1,5 +1,6 @@
 import type { Database } from "./db"
 import { generateId } from "./util"
+import { nextBoardSeq } from "./board"
 
 const MAX_CONTENT_BYTES = 10 * 1024 // 10KB
 
@@ -9,6 +10,8 @@ export interface SendMessageInput {
   from: string
   to: string
   content: string
+  visibility?: "public" | "direct"
+  mentions?: string[]
 }
 
 /** Input for broadcasting a message. */
@@ -16,6 +19,8 @@ export interface BroadcastMessageInput {
   teamId: string
   from: string
   content: string
+  visibility?: "public" | "direct"
+  mentions?: string[]
 }
 
 /** A message row from the database. */
@@ -30,19 +35,51 @@ export interface MessageRow {
 }
 
 /**
- * Insert a direct message into team_message. Returns the message ID.
- * Throws if content exceeds 10KB.
+ * Insert a direct message into team_message with board sequence metadata.
+ * Returns `{ id, seq }`. Throws if content exceeds 10KB.
  */
-export function sendMessage(db: Database, input: SendMessageInput): string {
+export function sendBoardMessage(db: Database, input: SendMessageInput): { id: string; seq: number } {
   if (new TextEncoder().encode(input.content).length > MAX_CONTENT_BYTES) {
     throw new Error("Message content exceeds 10KB limit")
   }
   const id = generateId("msg")
+  const seq = nextBoardSeq(db, input.teamId)
+  const visibility = input.visibility ?? "public"
+  const mentions = JSON.stringify(input.mentions ?? [])
   db.run(
-    "INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created) VALUES (?, ?, ?, ?, ?, 0, ?)",
-    [id, input.teamId, input.from, input.to, input.content, Date.now()]
+    `INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created, seq, visibility, mentions)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    [id, input.teamId, input.from, input.to, input.content, Date.now(), seq, visibility, mentions],
   )
-  return id
+  return { id, seq }
+}
+
+/**
+ * Insert a direct message into team_message. Returns the message ID.
+ * Throws if content exceeds 10KB.
+ */
+export function sendMessage(db: Database, input: SendMessageInput): string {
+  return sendBoardMessage(db, input).id
+}
+
+/**
+ * Insert a broadcast message (to_name = NULL) into team_message with board sequence metadata.
+ * Returns `{ id, seq }`. Throws if content exceeds 10KB.
+ */
+export function broadcastBoardMessage(db: Database, input: BroadcastMessageInput): { id: string; seq: number } {
+  if (new TextEncoder().encode(input.content).length > MAX_CONTENT_BYTES) {
+    throw new Error("Message content exceeds 10KB limit")
+  }
+  const id = generateId("msg")
+  const seq = nextBoardSeq(db, input.teamId)
+  const visibility = input.visibility ?? "public"
+  const mentions = JSON.stringify(input.mentions ?? [])
+  db.run(
+    `INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created, seq, visibility, mentions)
+     VALUES (?, ?, ?, NULL, ?, 0, ?, ?, ?, ?)`,
+    [id, input.teamId, input.from, input.content, Date.now(), seq, visibility, mentions],
+  )
+  return { id, seq }
 }
 
 /**
@@ -50,15 +87,7 @@ export function sendMessage(db: Database, input: SendMessageInput): string {
  * Throws if content exceeds 10KB.
  */
 export function broadcastMessage(db: Database, input: BroadcastMessageInput): string {
-  if (new TextEncoder().encode(input.content).length > MAX_CONTENT_BYTES) {
-    throw new Error("Message content exceeds 10KB limit")
-  }
-  const id = generateId("msg")
-  db.run(
-    "INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created) VALUES (?, ?, ?, NULL, ?, 0, ?)",
-    [id, input.teamId, input.from, input.content, Date.now()]
-  )
-  return id
+  return broadcastBoardMessage(db, input).id
 }
 
 /**

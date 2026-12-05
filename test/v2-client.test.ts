@@ -369,4 +369,30 @@ describe("createV2Client — OpenCode 2.0.19+ compatibility (issue #40)", () => 
     const client = createV2Client(ctx as never)
     expect(await client.agent?.readOnly("anything")).toBeUndefined()
   })
+
+  test("session.promptAsync forwards delivery='steer' for prompt and synthetic wakes", async () => {
+    const { calls, ctx } = mockCtx()
+    const client = createV2Client(ctx as never)
+    await client.session.promptAsync({
+      sessionID: "ses_child",
+      parts: [{ type: "text", text: "steer now" }],
+      delivery: "steer",
+    })
+    await client.session.promptAsync({
+      sessionID: "ses_lead",
+      parts: [{ type: "text", text: "urgent wake" }],
+      synthetic: true,
+      delivery: "steer",
+    })
+    expect(calls.find((c) => c.method === "prompt")?.input).toMatchObject({
+      sessionID: "ses_child",
+      text: "steer now",
+      delivery: "steer",
+    })
+    expect(calls.find((c) => c.method === "synthetic")?.input).toMatchObject({
+      sessionID: "ses_lead",
+      text: "urgent wake",
+      delivery: "steer",
+    })
+  })
 })

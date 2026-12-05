@@ -20,7 +20,8 @@ import { TokenBucket } from "./rate-limit"
 import { ActivityBuffer, recordFromToolBefore, recordFromToolAfter } from "./activity"
 import { buildLeadSystemPrompt, buildTeammateSystemPrompt, buildTeamCompactionContext } from "./system-prompt"
 import { startDashboard, type DashboardServer } from "./dashboard"
-import { EnsembleRpc, emitMemberEvent, emitNoticeEvent } from "./v2-rpc"
+import { EnsembleRpc, emitMemberEvent, emitNoticeEvent, emitBoardEvent } from "./v2-rpc"
+import { getRecentBoardMessages, makeBoardPreview } from "./board"
 import { isWorktreeInstance } from "./util"
 import { vlog } from "./log"
 
@@ -244,10 +245,15 @@ export async function setupEnsemble(
       teamContext: async (input) => {
         const sessionID = (input as { sessionID?: string }).sessionID ?? ""
         const teamInfo = findTeamBySession(db, registry, sessionID)
-        if (!teamInfo) return { team: null, members: [], tasks: { pending: 0, done: 0 } }
-        const members = db.query("SELECT name, status FROM team_member WHERE team_id = ?").all(
+        if (!teamInfo) return { team: null, members: [], tasks: { pending: 0, done: 0 }, board: [] }
+        const memberRows = db.query("SELECT name, status, session_id FROM team_member WHERE team_id = ?").all(
           teamInfo.teamId,
-        ) as Array<{ name: string; status: string }>
+        ) as Array<{ name: string; status: string; session_id: string }>
+        const members = memberRows.map((m) => ({
+          name: m.name,
+          status: m.status,
+          sessionID: m.session_id,
+        }))
         const pending = (
           db.query("SELECT COUNT(*) as c FROM team_task WHERE team_id = ? AND status != 'completed'").get(
             teamInfo.teamId,
@@ -258,7 +264,14 @@ export async function setupEnsemble(
             teamInfo.teamId,
           ) as { c: number }
         ).c
-        return { team: teamInfo.teamName, members, tasks: { pending, done } }
+        const board = getRecentBoardMessages(db, teamInfo.teamId, 6).map((entry) => ({
+          seq: entry.seq,
+          from: entry.from,
+          to: entry.to,
+          preview: makeBoardPreview(entry.content, 100),
+          time: entry.timeCreated,
+        }))
+        return { team: teamInfo.teamName, members, tasks: { pending, done }, board }
       },
     })
   } catch (err) {
@@ -369,6 +382,7 @@ export async function setupEnsemble(
 
   const client = createV2Client(ctx, rpc ? { rpcEmitter: rpc } : {})
   wakeClient = client
+  let dashboard: DashboardServer | null = null
   const deps: ToolDeps = {
     db,
     registry,
@@ -378,14 +392,31 @@ export async function setupEnsemble(
     directory: ctx.location.directory,
     config,
     progressTracker,
+    onBoardEvent: (event) => {
+      dashboard?.emitBoardEvent(event)
+      if (rpc) {
+        void emitBoardEvent(rpc, event).catch(() => undefined)
+      }
+    },
   }
   await registerV2Tools(ctx.tool, deps)
 
-  // Dashboard mirrors V1: main instance only, skipped when port is 0.
-  let dashboard: DashboardServer | null = null
+  // Dashboard mirrors V1: main instance only, skipped when port is 0. It is a
+  // process-global listener, so it is started here but not torn down with this
+  // instance: a location release disposes the plugin without re-running setup,
+  // and closing the port left the dashboard unreachable until a restart.
   const dashboardPort = options.dashboardPort ?? config.dashboardPort
   if (dashboardPort !== 0 && !isWorktreeInstance(ctx.location.directory)) {
-    dashboard = await startDashboard(db, dashboardPort, { activityBuffer, client, host: config.dashboardHost }).catch((err) => {
+    dashboard = await startDashboard(db, dashboardPort, {
+      activityBuffer,
+      client,
+      host: config.dashboardHost,
+      registry,
+      config,
+      onBoardEvent: (event) => {
+        if (rpc) void emitBoardEvent(rpc, event).catch(() => undefined)
+      },
+    }).catch((err) => {
       vlog(`init:dashboard:failed err=${err instanceof Error ? err.message : String(err)}`)
       return null
     })
@@ -398,7 +429,6 @@ export async function setupEnsemble(
     dispatch,
     dispose: async () => {
       controller.abort()
-      dashboard?.stop()
     },
   }
 }

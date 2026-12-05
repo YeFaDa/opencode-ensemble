@@ -7,6 +7,10 @@ import { log } from "./log"
 export interface WakeLeadOptions {
   /** Send even when the lead session is busy, and skip the cooldown (system/error notifications). */
   force?: boolean
+  /** Steer a busy lead immediately with inline message previews and bypass cooldown. */
+  immediate?: boolean
+  /** Explicit delivery mode for V2 hosts ('steer' injects mid-turn; 'queue' waits for idle). */
+  delivery?: "steer" | "queue"
   /** Coalescing window override (tests); defaults to {@link WAKE_COOLDOWN_MS}. */
   cooldownMs?: number
 }
@@ -121,8 +125,9 @@ export async function wakeLeadIfPending(
   }
 
   const cooldownMs = options.cooldownMs ?? WAKE_COOLDOWN_MS
+  const bypass = options.force === true || options.immediate === true
   const now = Date.now()
-  if (!options.force && now - before.lastWakeAt < cooldownMs) {
+  if (!bypass && now - before.lastWakeAt < cooldownMs) {
     const remaining = cooldownMs - (now - before.lastWakeAt)
     scheduleCooldownRetry(client, db, teamId, options, remaining)
     log(`wake:skip team=${teamId} reason=cooldown retryIn=${remaining}ms`)
@@ -137,8 +142,8 @@ export async function wakeLeadIfPending(
     // event (V1 in index.ts, V2 in v2-setup.ts), which re-checks unseen
     // messages first. lead_status is persisted so this decision is reliable
     // from teammate instances and between LLM steps. System/error
-    // notifications can force the wake.
-    if (!options.force && leadIsBusy(before.leadStatus)) {
+    // notifications (force) and urgent immediate wakes steer through.
+    if (!bypass && leadIsBusy(before.leadStatus)) {
       log(`wake:skip team=${teamId} reason=lead-busy status=${before.leadStatus}`)
       return false
     }
@@ -157,7 +162,7 @@ export async function wakeLeadIfPending(
       log(`wake:skip team=${teamId} reason=drained`)
       return false
     }
-    if (!options.force && leadIsBusy(after.leadStatus)) {
+    if (!bypass && leadIsBusy(after.leadStatus)) {
       log(`wake:skip team=${teamId} reason=lead-busy status=${after.leadStatus}`)
       return false
     }
@@ -170,10 +175,28 @@ export async function wakeLeadIfPending(
     // Persisted, not in-memory: worktree teammate instances share this DB.
     db.run("UPDATE team SET last_wake_at = ? WHERE id = ? AND status = 'active'", [Date.now(), teamId])
     const senderText = after.senders.length > 0 ? ` from ${after.senders.join(", ")}` : ""
+    let wakeText = `[System: ${after.count} new team message(s)${senderText}] — use team_results to read them`
+    if (options.immediate) {
+      const latest = db.query(
+        `SELECT from_name, content FROM team_message
+         WHERE team_id = ? AND to_name = 'lead' AND read = 0 AND delivered = 0 AND wake_suppressed = 0
+         ORDER BY time_created DESC LIMIT 3`,
+      ).all(teamId) as Array<{ from_name: string; content: string }>
+      if (latest.length > 0) {
+        const previews = latest.reverse().map((row) => {
+          const singleLine = row.content.replace(/\s+/g, " ").trim()
+          const clipped = singleLine.length > 160 ? `${singleLine.slice(0, 157)}...` : singleLine
+          return `  - [${row.from_name}]: ${clipped}`
+        })
+        wakeText = `${wakeText}\n${previews.join("\n")}`
+      }
+    }
+    const delivery = options.delivery ?? (options.immediate ? "steer" : undefined)
     client.session.promptAsync({
       sessionID: after.leadSessionID,
-      parts: [{ type: "text", text: `[System: ${after.count} new team message(s)${senderText}] — use team_results to read them` }],
+      parts: [{ type: "text", text: wakeText }],
       synthetic: true,
+      ...(delivery ? { delivery } : {}),
       ...(selection.agent ? { agent: selection.agent } : {}),
       ...(selection.model ? { model: selection.model } : {}),
     }).catch((err) => {

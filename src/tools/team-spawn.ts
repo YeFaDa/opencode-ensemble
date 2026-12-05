@@ -1,6 +1,6 @@
 import type { ToolDeps, PermissionRule } from "../types"
 import { validateMemberName } from "../util"
-import { requireLead } from "./shared"
+import { requireLead, requireTeamMember } from "./shared"
 import { claimTask } from "./team-claim"
 import { notifyLead } from "../notify"
 import { releaseMemberTasks } from "../tasks"
@@ -8,6 +8,9 @@ import { parseModelId, formatModelId, getSessionSelection } from "../member-mode
 import { log } from "../log"
 import type { EnsembleConfig } from "../config"
 import { getTeamResourceParts, teamWorktreeName, preserveBranch, preservedBranchName } from "./merge-helper"
+import { sendBoardMessage } from "../messaging"
+import { advanceBoardCursor, makeBoardPreview } from "../board"
+import { getMemberParent } from "../family"
 
 /** Tracks consecutive spawn failures per team for circuit breaker. */
 export const spawnFailures = new Map<string, { count: number; lastError: string }>()
@@ -65,7 +68,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  */
 export async function executeTeamSpawn(
   deps: ToolDeps,
-  args: { name: string; agent?: string | null; prompt: string; model?: string; claim_task?: string; worktree?: boolean; plan_approval?: boolean },
+  args: { name: string; agent?: string | null; prompt: string; model?: string; claim_task?: string; worktree?: boolean; plan_approval?: boolean; helper?: boolean },
   sessionId: string,
 ): Promise<string> {
   // Normalize agent: the tool schema defaults to "build", but Zod's .default()
@@ -76,7 +79,27 @@ export async function executeTeamSpawn(
   const nameError = validateMemberName(args.name)
   if (nameError) throw new Error(nameError)
 
-  const teamInfo = requireLead(deps, sessionId)
+  let teamInfo: { teamId: string; teamName: string }
+  let parentMember: string | null = null
+  if (args.helper === true) {
+    const caller = requireTeamMember(deps, sessionId)
+    teamInfo = { teamId: caller.teamId, teamName: caller.teamName }
+    if (caller.role === "member") {
+      if (deps.config.allowWorkerHelpers === false) {
+        throw new Error("Worker helpers are disabled by configuration.")
+      }
+      const callerName = caller.memberName ?? "unknown"
+      if (getMemberParent(deps.db, caller.teamId, callerName) !== null) {
+        throw new Error("Helpers cannot spawn nested helpers (max depth 1).")
+      }
+      if (args.worktree === true) {
+        throw new Error("Helpers cannot create separate git worktrees; omit worktree or pass worktree: false.")
+      }
+      parentMember = callerName
+    }
+  } else {
+    teamInfo = requireLead(deps, sessionId)
+  }
 
   // Circuit breaker — stop retrying after 3 consecutive failures
   const failures = spawnFailures.get(teamInfo.teamId)
@@ -94,7 +117,7 @@ export async function executeTeamSpawn(
   // never gets a worktree or a shell allow. Fall back to the built-in names.
   const isReadOnly = (await deps.client.agent?.readOnly(agent).catch(() => undefined))
     ?? (agent === "plan" || agent === "explore")
-  const useWorktree = args.worktree !== false && !isReadOnly && !isWorktreeDirectory(deps.directory)
+  const useWorktree = parentMember === null && args.worktree !== false && !isReadOnly && !isWorktreeDirectory(deps.directory)
   const usePlanApproval = args.plan_approval === true
 
   log(`spawn:start name=${args.name} agent=${agent} worktree=${useWorktree}`)
@@ -195,6 +218,12 @@ export async function executeTeamSpawn(
   permission.push(
     ...TEAM_TOOLS.map(t => ({ permission: t, pattern: "*", action: "allow" as const })),
   )
+  if (parentMember === null && !isReadOnly && deps.config.allowWorkerHelpers !== false) {
+    permission.push(
+      { permission: "team_spawn", pattern: "*", action: "allow" },
+      { permission: "team_shutdown", pattern: "*", action: "allow" },
+    )
+  }
 
   // Code Mode is the invocation path for plugin tools on V2 — without this,
   // read-only agents (deny-all policies like explore's) cannot reach any
@@ -274,9 +303,9 @@ export async function executeTeamSpawn(
   if (resolvedModel) log(`spawn:model name=${args.name} model=${resolvedModel}`)
 
   deps.db.run(
-    `INSERT INTO team_member (team_id, name, session_id, agent, status, execution_status, model, prompt, worktree_dir, worktree_branch, workspace_id, plan_approval, time_created, time_updated)
-     VALUES (?, ?, ?, ?, 'busy', 'starting', ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [teamInfo.teamId, args.name, childSessionId, agent, resolvedModel ?? null, args.prompt, worktreeDir, worktreeBranch, workspaceId, planApproval, now, now]
+    `INSERT INTO team_member (team_id, name, session_id, agent, status, execution_status, model, prompt, worktree_dir, worktree_branch, workspace_id, plan_approval, parent_member, time_created, time_updated)
+     VALUES (?, ?, ?, ?, 'busy', 'starting', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [teamInfo.teamId, args.name, childSessionId, agent, resolvedModel ?? null, args.prompt, worktreeDir, worktreeBranch, workspaceId, planApproval, parentMember, now, now]
   )
 
   // Row is inserted as 'busy' directly -- there is no ready->busy status-event
@@ -287,6 +316,29 @@ export async function executeTeamSpawn(
 
   // Register in memory
   deps.registry.register(teamInfo.teamId, args.name, childSessionId)
+
+  // Post concise public brief on the Swarm Board (top-level teammates only;
+  // scoped helpers stay private to their nuclear family).
+  if (deps.config.swarmBoard !== false && parentMember === null) {
+    const briefText = `[Brief] ${makeBoardPreview(args.prompt, 400)}`
+    const { id: briefId, seq: briefSeq } = sendBoardMessage(deps.db, {
+      teamId: teamInfo.teamId,
+      from: "system",
+      to: args.name,
+      content: briefText,
+      visibility: "public",
+      mentions: [args.name],
+    })
+    deps.db.run("UPDATE team_message SET delivered = 1, read = 1 WHERE id = ?", [briefId])
+    advanceBoardCursor(deps.db, teamInfo.teamId, args.name, briefSeq)
+    deps.onBoardEvent?.({
+      teamId: teamInfo.teamId,
+      seq: briefSeq,
+      from: "system",
+      to: args.name,
+      preview: makeBoardPreview(briefText),
+    })
+  }
 
   // Auto-claim a task for this teammate when claim_task is provided (issue #27).
   // Claims atomically so a task is never double-assigned when the lead hands out
@@ -304,10 +356,16 @@ export async function executeTeamSpawn(
   }
 
   // Build teammate context message
-  const context = [
-    `You are "${args.name}", a teammate in team "${teamInfo.teamName}".`,
-    `Your agent type is "${agent}".`,
-  ]
+  const context = parentMember !== null
+    ? [
+        `You are "${args.name}", a scoped helper spawned by "${parentMember}" in team "${teamInfo.teamName}".`,
+        `Your agent type is "${agent}".`,
+        `Nuclear-family rule: report findings to "${parentMember}" via team_message (not "lead").`,
+      ]
+    : [
+        `You are "${args.name}", a teammate in team "${teamInfo.teamName}".`,
+        `Your agent type is "${agent}".`,
+      ]
 
   // Show other teammates so this agent knows who to message
   const otherMembers = deps.db.query(
@@ -377,6 +435,10 @@ export async function executeTeamSpawn(
       "- Keep peer messages focused and actionable — coordinate, don't chat.",
     )
   }
+  context.push(
+    "- All team_message / team_broadcast posts appear on the shared Swarm Board; pass immediate: true when steering a busy teammate or reporting an urgent blocker, and use @name to loop in peers directly.",
+    "- Own your slice end-to-end as a focused single-agent loop — share concrete facts, decisions, or blockers rather than chatter.",
+  )
 
   context.push("", "When you finish your task:")
   if (!isReadOnly && worktreeBranch) {
@@ -391,8 +453,9 @@ export async function executeTeamSpawn(
       "2. Send ONE message to the lead using team_message with this format:",
     )
   } else {
+    const reportTarget = parentMember ?? "lead"
     context.push(
-      "1. Send ONE message to the lead using team_message with this format:",
+      `1. Send ONE message to ${reportTarget} using team_message with this format:`,
     )
   }
   context.push(

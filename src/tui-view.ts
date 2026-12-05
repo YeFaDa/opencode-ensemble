@@ -2,6 +2,48 @@
 export interface SidebarMember {
   name: string
   status: string
+  sessionID?: string
+}
+
+/** Compact Swarm Board message entry for sidebar rendering. */
+export interface SidebarBoardEntry {
+  seq: number
+  from: string
+  to: string | null
+  preview: string
+  time: number
+}
+
+/** Mouse-up events that should activate a dashboard link or member row. */
+export interface LinkActivationEvent {
+  button: number
+  isDragging?: boolean
+}
+
+/** Accept only an un-dragged primary-button release as a link activation. */
+export function isPrimaryLinkActivation(event: LinkActivationEvent): boolean {
+  return event.button === 0 && event.isDragging !== true
+}
+
+/** Cross-version layout measurement surface for OpenTUI renderables. */
+export interface LayoutMeasureNode {
+  getLayout?: () => { width: number }
+  getLayoutNode?: () => { getComputedWidth: () => number }
+}
+
+/** Read a renderable width across OpenTUI versions. */
+export function getLayoutWidth(node: LayoutMeasureNode | undefined): number | undefined {
+  const layoutWidth = node?.getLayout?.().width
+  if (layoutWidth && layoutWidth > 0) return layoutWidth
+  return node?.getLayoutNode?.().getComputedWidth()
+}
+
+/** Format a single Swarm Board entry for compact sidebar display. */
+export function formatBoardLine(entry: SidebarBoardEntry, maxWidth?: number): string {
+  const target = entry.to ?? "all"
+  const full = `${entry.from}→${target}: ${entry.preview}`
+  if (!maxWidth || maxWidth <= 1 || full.length <= maxWidth) return full
+  return `${full.slice(0, maxWidth - 1)}…`
 }
 
 /** Rendered sidebar model: counts plus one line per member. */

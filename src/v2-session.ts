@@ -41,13 +41,14 @@ export async function createTeammateSession(
   return created.id
 }
 
-/** Deliver a system text to a session. Uses queue delivery (spike-verified). */
+/** Deliver a system text to a session. Uses queue delivery by default, or steer to inject mid-turn. */
 export async function deliverPrompt(
   port: V2SessionPort,
   sessionID: string,
   text: string,
+  delivery: "steer" | "queue" = "queue",
 ): Promise<unknown> {
-  return port.prompt({ sessionID, text, delivery: "queue" })
+  return port.prompt({ sessionID, text, delivery })
 }
 
 /** Interrupt a teammate session (V2 replacement for abort). Best-effort. */

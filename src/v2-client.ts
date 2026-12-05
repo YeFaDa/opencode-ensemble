@@ -201,10 +201,11 @@ export function createV2Client(ctx: V2Context, deps: V2ClientDeps = {}): PluginC
         return { data: { id: created.id } }
       },
       promptAsync: async (options) => {
+        const delivery = options.delivery ?? "queue"
         // Synthetic (system) messages render as persistent transcript entries
         // instead of fake user turns — the native form for agent notifications.
         if (options.synthetic) {
-          return ctx.session.synthetic({ sessionID: options.sessionID, text: joinParts(options.parts), delivery: "queue" })
+          return ctx.session.synthetic({ sessionID: options.sessionID, text: joinParts(options.parts), delivery })
         }
         if (options.agent) {
           await ctx.session.switchAgent({ sessionID: options.sessionID, agent: options.agent })
@@ -223,7 +224,7 @@ export function createV2Client(ctx: V2Context, deps: V2ClientDeps = {}): PluginC
           })
         }
         const text = joinParts(options.parts)
-        return ctx.session.prompt({ sessionID: options.sessionID, text, delivery: "queue" })
+        return ctx.session.prompt({ sessionID: options.sessionID, text, delivery })
       },
       abort: async (options) => ctx.session.interrupt({ sessionID: options.sessionID }),
       status: async () => {

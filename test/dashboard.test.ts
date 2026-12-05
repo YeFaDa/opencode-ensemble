@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test"
 import type { Database } from "../src/db"
 import { setupDb, insertTeam, insertMember, mockClient } from "./helpers"
 import { startDashboard, parseMessageParts } from "../src/dashboard"
+import { savePlaybookSnapshot } from "../src/playbook"
 import { ActivityBuffer } from "../src/activity"
 import type { PluginClient } from "../src/types"
 
@@ -700,6 +701,100 @@ describe("dashboard", () => {
       const body = await res.json() as { activity: unknown[]; session: unknown }
       expect(body.activity).toEqual([])
       expect(body.session).toBeNull()
+    })
+  })
+
+  describe("A2A / External Swarm Board & Playbook endpoints", () => {
+    test("POST /api/board persists public message, steers busy member, and emits onBoardEvent", async () => {
+      const client = mockClient()
+      const boardEvents: unknown[] = []
+      insertTeam(db, "t1", "alpha", "lead-sess")
+      insertMember(db, "t1", "api", "sess-api", "busy", "running")
+
+      server = await startDashboard(db, port, {
+        client,
+        onBoardEvent: (ev) => boardEvents.push(ev),
+      })
+
+      const res = await fetch(`http://localhost:${port}/api/board`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: "human", to: "api", text: "Check webhook retry", immediate: true }),
+      })
+      expect(res.status).toBe(201)
+      const body = await res.json() as { id: string; seq: number; teamId: string; delivered: boolean }
+      expect(body.seq).toBe(1)
+      expect(body.teamId).toBe("t1")
+      expect(body.delivered).toBe(true)
+      expect(boardEvents).toHaveLength(1)
+
+      const promptCalls = client.calls.filter((c) => c.method === "session.promptAsync")
+      expect(promptCalls).toHaveLength(1)
+      expect(promptCalls[0]!.args[0]).toMatchObject({
+        sessionID: "sess-api",
+        delivery: "steer",
+      })
+    })
+
+    test("POST /api/board enforces bearer token when configured and rejects invalid payloads", async () => {
+      insertTeam(db, "t1", "alpha", "lead-sess")
+      server = await startDashboard(db, port, { token: "secret-123" })
+
+      const unauth = await fetch(`http://localhost:${port}/api/board`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "hello" }),
+      })
+      expect(unauth.status).toBe(401)
+
+      const bad = await fetch(`http://localhost:${port}/api/board`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer secret-123" },
+        body: JSON.stringify({ text: "   " }),
+      })
+      expect(bad.status).toBe(400)
+    })
+
+    test("GET /api/events streams SSE connected frame and live board events", async () => {
+      server = await startDashboard(db, port)
+      const controller = new AbortController()
+      const res = await fetch(`http://localhost:${port}/api/events`, { signal: controller.signal })
+      expect(res.status).toBe(200)
+      expect(res.headers.get("content-type")).toContain("text/event-stream")
+
+      const reader = res.body!.getReader()
+      const decoder = new TextDecoder()
+      const first = await reader.read()
+      expect(decoder.decode(first.value)).toContain("event: connected")
+
+      server!.emitBoardEvent({ teamId: "t1", seq: 7, from: "alice", to: "lead", preview: "SSE live" })
+      const second = await reader.read()
+      const chunk = decoder.decode(second.value)
+      expect(chunk).toContain("event: board")
+      expect(chunk).toContain("SSE live")
+      controller.abort()
+    })
+
+    test("GET /api/playbook and POST /api/playbook/rollback inspect and restore versions", async () => {
+      savePlaybookSnapshot(db, "default", { summary: "v1", lessons: ["L1"] })
+      savePlaybookSnapshot(db, "default", { summary: "v2", lessons: ["L2"] })
+      server = await startDashboard(db, port)
+
+      const listRes = await fetch(`http://localhost:${port}/api/playbook?projectId=default`)
+      expect(listRes.status).toBe(200)
+      const listed = await listRes.json() as { active: { version: number }; versions: Array<{ version: number }> }
+      expect(listed.active.version).toBe(2)
+      expect(listed.versions).toHaveLength(2)
+
+      const rbRes = await fetch(`http://localhost:${port}/api/playbook/rollback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: "default", version: 1 }),
+      })
+      expect(rbRes.status).toBe(200)
+      const rbBody = await rbRes.json() as { playbook: { version: number; active: boolean } }
+      expect(rbBody.playbook.version).toBe(1)
+      expect(rbBody.playbook.active).toBe(true)
     })
   })
 })

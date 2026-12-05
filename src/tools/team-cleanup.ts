@@ -6,6 +6,7 @@ import { getTeamResourceParts, mergeBranch, deleteBranch, preserveBranch, preser
 import type { MergeBranchFn, DeleteBranchFn, PreserveBranchFn, OverlapCheckFn } from "./merge-helper"
 import { log } from "../log"
 import { runCommand } from "../process"
+import { extractTrajectoryLessons, savePlaybookSnapshot } from "../playbook"
 
 type PurgeApprovalFn = (preview: string) => Promise<void>
 type ListBranchesFn = (namespace: string, cwd: string) => Promise<string[]>
@@ -546,6 +547,23 @@ export async function executeTeamCleanup(
     }
   }
 
+  // Refine project playbook snapshot from this team's trajectory before archiving
+  let playbookNote: string | null = null
+  if (deps.config.autoRefinePlaybook !== false) {
+    const teamRow = deps.db.query("SELECT project_id FROM team WHERE id = ?").get(teamInfo.teamId) as { project_id: string } | null
+    if (teamRow?.project_id) {
+      const refined = extractTrajectoryLessons(deps.db, teamInfo.teamId)
+      if (refined.lessons.length > 0) {
+        const snap = savePlaybookSnapshot(deps.db, teamRow.project_id, {
+          summary: refined.summary,
+          lessons: refined.lessons,
+          sourceTeam: teamInfo.teamName,
+        })
+        playbookNote = `Saved project playbook snapshot v${snap.version} (${snap.lessons.length} lessons).`
+      }
+    }
+  }
+
   // Archive team
   deps.db.run("UPDATE team SET status = 'archived', time_updated = ? WHERE id = ?", [Date.now(), teamInfo.teamId])
 
@@ -555,6 +573,7 @@ export async function executeTeamCleanup(
 
   // Build response
   const parts: string[] = [`Team "${teamInfo.teamName}" cleaned up.`]
+  if (playbookNote) parts.push(playbookNote)
   if (merged.length > 0) {
     parts.push(`Safety-net merged ${merged.length} unmerged branch(es): ${merged.join(", ")}. Review with: git diff`)
   }

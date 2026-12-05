@@ -3,6 +3,15 @@ import type { MemberRegistry, DescendantTracker, PendingPurgeApprovals } from ".
 import type { EnsembleConfig } from "./config"
 import type { ProgressTracker } from "./progress"
 
+/** Payload emitted when a public message is posted to the shared Swarm Board. */
+export interface BoardEventPayload {
+  teamId: string
+  seq: number
+  from: string
+  to: string | null
+  preview: string
+}
+
 /**
  * Shared dependencies injected into every tool's execute function.
  * This avoids global state and makes tools testable with mocks.
@@ -20,6 +29,8 @@ export interface ToolDeps {
   config: Required<EnsembleConfig>
   /** Stall/activity tracker — shared with the Watchdog. */
   progressTracker: ProgressTracker
+  /** Optional callback invoked when a public Swarm Board message is persisted. */
+  onBoardEvent?: (event: BoardEventPayload) => void
 }
 
 /** A single permission rule for session-level enforcement. */
@@ -56,6 +67,8 @@ export interface PluginClient {
       system?: string
       /** V2: deliver as a synthetic (system) message instead of a user prompt. */
       synthetic?: boolean
+      /** V2: 'steer' injects immediately mid-turn; 'queue' waits until idle. */
+      delivery?: "steer" | "queue"
     }): Promise<unknown>
     abort(options: { sessionID: string }): Promise<unknown>
     status(): Promise<{ data?: Record<string, { type: string }> }>

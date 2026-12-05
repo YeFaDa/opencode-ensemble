@@ -45,6 +45,16 @@ export interface EnsembleConfig {
    * Lower settings avoid invalidating provider prefix caches on every change.
    */
   systemPromptTeamState?: "full" | "state-only" | "off"
+  /** Steer busy recipients immediately via delivery: "steer" on V2 hosts (default: true). */
+  immediateDelivery?: boolean
+  /** Enable shared public Swarm Board visibility, @mention routing, and peer re-engagement (default: true). */
+  swarmBoard?: boolean
+  /** Allow top-level writable workers to spawn/stop scoped read-only helpers (default: true). */
+  allowWorkerHelpers?: boolean
+  /** Automatically refine and snapshot project playbook lessons on team_cleanup (default: true). */
+  autoRefinePlaybook?: boolean
+  /** Optional Bearer token for Dashboard / A2A mutation endpoints (POST /api/board, rollback). */
+  dashboardToken?: string
 }
 
 /** Default configuration values. */
@@ -67,6 +77,11 @@ export const DEFAULT_CONFIG: Required<EnsembleConfig> = {
   systemPromptTeamState: "full",
   taskDepthLimit: 0,
   taskDepthLimitOverflowAction: "lead_resolve",
+  immediateDelivery: true,
+  swarmBoard: true,
+  allowWorkerHelpers: true,
+  autoRefinePlaybook: true,
+  dashboardToken: "",
 }
 
 /** Read a JSON config file, returning an empty object on missing/invalid. */
@@ -97,6 +112,11 @@ function readConfigFile(filePath: string): Partial<EnsembleConfig> {
     if (typeof raw.systemPromptTeamState === "string" && ["full", "state-only", "off"].includes(raw.systemPromptTeamState)) {
       result.systemPromptTeamState = raw.systemPromptTeamState as "full" | "state-only" | "off"
     }
+    if (typeof raw.immediateDelivery === "boolean") result.immediateDelivery = raw.immediateDelivery
+    if (typeof raw.swarmBoard === "boolean") result.swarmBoard = raw.swarmBoard
+    if (typeof raw.allowWorkerHelpers === "boolean") result.allowWorkerHelpers = raw.allowWorkerHelpers
+    if (typeof raw.autoRefinePlaybook === "boolean") result.autoRefinePlaybook = raw.autoRefinePlaybook
+    if (typeof raw.dashboardToken === "string") result.dashboardToken = raw.dashboardToken
     // Accept the issue #42 snake_case spellings as aliases; camelCase wins.
     const depthLimit = typeof raw.taskDepthLimit === "number" ? raw.taskDepthLimit : raw.depth_limit
     if (typeof depthLimit === "number" && Number.isInteger(depthLimit) && depthLimit >= 0) {
@@ -138,6 +158,9 @@ export function loadConfig(projectDir: string): Required<EnsembleConfig> {
 
   const stall = process.env.STALL_THRESHOLD_MS
   if (stall !== undefined) merged.stallThresholdMs = stall === "0" ? 0 : (parseInt(stall, 10) || merged.stallThresholdMs)
+
+  const dashboardToken = process.env.OPENCODE_ENSEMBLE_DASHBOARD_TOKEN
+  if (dashboardToken !== undefined) merged.dashboardToken = dashboardToken
 
   return merged
 }

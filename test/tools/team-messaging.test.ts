@@ -456,3 +456,93 @@ describe("team_message — plan approval", () => {
   })
 })
 
+describe("team_message & team_broadcast — Swarm Board & immediate steer", () => {
+  let deps: ReturnType<typeof setupDeps>
+
+  beforeEach(() => {
+    deps = setupDeps()
+    insertTeam(deps.db, "t1", "swarm-team", "lead-sess")
+    insertMember(deps.db, "t1", "alice", "sess-alice", "busy", "running")
+    insertMember(deps.db, "t1", "bob", "sess-bob", "ready", "idle")
+    insertMember(deps.db, "t1", "carol", "sess-carol", "busy", "running")
+    deps.registry.register("t1", "alice", "sess-alice")
+    deps.registry.register("t1", "bob", "sess-bob")
+    deps.registry.register("t1", "carol", "sess-carol")
+  })
+
+  test("immediate=true steers a busy lead with delivery='steer' and inline preview", async () => {
+    deps.db.run("UPDATE team SET lead_status = 'busy' WHERE id = 't1'")
+    await executeTeamMessage(deps, { to: "lead", text: "Need schema decision now", immediate: true }, "sess-alice")
+    await flushWakes()
+
+    const promptCalls = deps.client.calls.filter((c) => c.method === "session.promptAsync")
+    expect(promptCalls).toHaveLength(1)
+    const call = promptCalls[0]!.args[0] as { sessionID: string; delivery?: string; parts: Array<{ text: string }> }
+    expect(call.sessionID).toBe("lead-sess")
+    expect(call.delivery).toBe("steer")
+    expect(call.parts[0]!.text).toContain("Need schema decision now")
+  })
+
+  test("busy teammate receives delivery='steer' and unread Swarm Board delta", async () => {
+    await executeTeamMessage(deps, { to: "bob", text: "Schema uses uuid v7" }, "sess-carol")
+    deps.client.calls.length = 0
+
+    await executeTeamMessage(deps, { to: "alice", text: "Check uuid change" }, "sess-bob")
+    const promptCalls = deps.client.calls.filter((c) => c.method === "session.promptAsync")
+    expect(promptCalls).toHaveLength(1)
+    const call = promptCalls[0]!.args[0] as { sessionID: string; delivery?: string; parts: Array<{ text: string }> }
+    expect(call.sessionID).toBe("sess-alice")
+    expect(call.delivery).toBe("steer")
+    expect(call.parts[0]!.text).toContain("[Swarm Board updates]:")
+    expect(call.parts[0]!.text).toContain("Schema uses uuid v7")
+  })
+
+  test("immediate=true re-engages a completed teammate within peer budget, and blocks when budget exceeded", async () => {
+    deps.db.run("UPDATE team_member SET reported_to_lead = 1 WHERE team_id = 't1' AND name = 'bob'")
+
+    const first = await executeTeamMessage(deps, { to: "bob", text: "Quick question on API", immediate: true }, "sess-alice")
+    expect(first).toContain("Message sent to bob")
+    expect(deps.client.calls.filter((c) => c.method === "session.promptAsync")).toHaveLength(1)
+
+    // Exhaust peer budget (default 5)
+    deps.config.peerMessageLimit = 1
+    const second = await executeTeamMessage(deps, { to: "bob", text: "Another ping", immediate: true }, "sess-alice")
+    expect(second).toContain("peer exchange limit reached")
+    expect(deps.client.calls.filter((c) => c.method === "session.promptAsync")).toHaveLength(1)
+  })
+
+  test("@mention in public team_message notifies mentioned peer and emits onBoardEvent", async () => {
+    const events: Array<{ seq: number; from: string; to: string | null }> = []
+    deps.onBoardEvent = (ev) => events.push(ev)
+
+    await executeTeamMessage(deps, { to: "bob", text: "API ready, @carol please verify tests" }, "sess-alice")
+    const promptCalls = deps.client.calls.filter((c) => c.method === "session.promptAsync")
+    const sessions = promptCalls.map((c) => (c.args[0] as { sessionID: string }).sessionID)
+    expect(sessions).toContain("sess-bob")
+    expect(sessions).toContain("sess-carol")
+    expect(events).toHaveLength(1)
+    expect(events[0]!.from).toBe("alice")
+  })
+
+  test("visibility='direct' stays off public Swarm Board and does not trigger @mention fan-out", async () => {
+    const events: unknown[] = []
+    deps.onBoardEvent = (ev) => events.push(ev)
+
+    await executeTeamMessage(deps, { to: "bob", text: "Private note @carol", visibility: "direct" }, "sess-alice")
+    const promptCalls = deps.client.calls.filter((c) => c.method === "session.promptAsync")
+    expect(promptCalls).toHaveLength(1)
+    expect((promptCalls[0]!.args[0] as { sessionID: string }).sessionID).toBe("sess-bob")
+    expect(events).toHaveLength(0)
+  })
+
+  test("team_broadcast with immediate=true steers busy teammates and lead", async () => {
+    await executeTeamBroadcast(deps, { text: "Stop and rebase", immediate: true }, "sess-bob")
+    const promptCalls = deps.client.calls.filter((c) => c.method === "session.promptAsync")
+    expect(promptCalls.length).toBe(3) // lead, alice, carol
+    for (const c of promptCalls) {
+      expect((c.args[0] as { delivery?: string }).delivery).toBe("steer")
+    }
+  })
+})
+
+

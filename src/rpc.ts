@@ -38,7 +38,11 @@ export const EnsembleRpc = Rpc.define({
             type: "array",
             items: {
               type: "object",
-              properties: { name: { type: "string" }, status: { type: "string" } },
+              properties: {
+                name: { type: "string" },
+                status: { type: "string" },
+                sessionID: { type: "string" },
+              },
               required: ["name", "status"],
               additionalProperties: false,
             },
@@ -51,6 +55,21 @@ export const EnsembleRpc = Rpc.define({
             },
             required: ["pending", "done"],
             additionalProperties: false,
+          },
+          board: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                seq: { type: "number" },
+                from: { type: "string" },
+                to: { type: ["string", "null"] },
+                preview: { type: "string" },
+                time: { type: "number" },
+              },
+              required: ["seq", "from", "to", "preview", "time"],
+              additionalProperties: false,
+            },
           },
         },
         required: ["team", "members", "tasks"],
@@ -69,6 +88,20 @@ export const EnsembleRpc = Rpc.define({
           to: { type: "string" },
         },
         required: ["memberName", "teamId", "from", "to"],
+        additionalProperties: false,
+      },
+    },
+    board: {
+      schema: {
+        type: "object",
+        properties: {
+          teamId: { type: "string" },
+          seq: { type: "number" },
+          from: { type: "string" },
+          to: { type: ["string", "null"] },
+          preview: { type: "string" },
+        },
+        required: ["teamId", "seq", "from", "to", "preview"],
         additionalProperties: false,
       },
     },

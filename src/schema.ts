@@ -218,6 +218,28 @@ export const MIGRATIONS: string[] = [
   // system prompt and team_results, but never count toward a wake, so the idle
   // backstop cannot queue one that lands after cleanup (#48).
   `ALTER TABLE team_message ADD COLUMN wake_suppressed INTEGER NOT NULL DEFAULT 0;`,
+  // Migration 14: Shared public Swarm Board — monotonic per-team sequence,
+  // visibility ('public' | 'direct'), JSON mentions, and per-member/lead read cursors.
+  `ALTER TABLE team_message ADD COLUMN seq INTEGER;
+   ALTER TABLE team_message ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public' CHECK(visibility IN ('public', 'direct'));
+   ALTER TABLE team_message ADD COLUMN mentions TEXT;
+   ALTER TABLE team_member ADD COLUMN last_board_seq INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE team ADD COLUMN lead_board_seq INTEGER NOT NULL DEFAULT 0;
+   CREATE INDEX IF NOT EXISTS team_message_board_seq_idx ON team_message(team_id, seq);`,
+  // Migration 15: Worker helpers (nuclear-family parent_member) + Continual
+  // Swarm Playbook snapshots with versioned rollback.
+  `ALTER TABLE team_member ADD COLUMN parent_member TEXT;
+   CREATE TABLE IF NOT EXISTS project_playbook (
+     id           TEXT PRIMARY KEY,
+     project_id   TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+     version      INTEGER NOT NULL,
+     summary      TEXT NOT NULL,
+     lessons      TEXT NOT NULL,
+     source_team  TEXT,
+     active       INTEGER NOT NULL DEFAULT 1,
+     time_created INTEGER NOT NULL
+   );
+   CREATE INDEX IF NOT EXISTS project_playbook_project_idx ON project_playbook(project_id, version DESC);`,
 ]
 
 /**

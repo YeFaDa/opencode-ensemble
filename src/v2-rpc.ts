@@ -1,4 +1,5 @@
 import { EnsembleRpc } from "./rpc"
+import type { BoardEventPayload } from "./types"
 
 export { EnsembleRpc }
 
@@ -13,6 +14,14 @@ export async function emitMemberEvent(
   data: { memberName: string; teamId: string; from: string; to: string },
 ): Promise<void> {
   await registration.events.emit("member", data)
+}
+
+/** Publish a public Swarm Board post for companions. */
+export async function emitBoardEvent(
+  registration: RpcEmitter,
+  data: BoardEventPayload,
+): Promise<void> {
+  await registration.events.emit("board", data)
 }
 
 /** Publish a toast payload for companions. */
