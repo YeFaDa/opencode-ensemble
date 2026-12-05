@@ -142,6 +142,7 @@ export async function executeTeamMessage(
       )
       messageText = `[Plan Rejected: ${args.reject}] ${args.text}`
     }
+    deps.onStateChange?.(teamInfo.teamId, "plan_approval")
   }
 
   const { id: msgId, seq } = sendBoardMessage(deps.db, {

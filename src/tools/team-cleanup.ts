@@ -570,6 +570,7 @@ export async function executeTeamCleanup(
   // Clean up in-memory state
   deps.registry.unregisterTeam(teamInfo.teamId)
   spawnFailures.delete(teamInfo.teamId)
+  deps.onStateChange?.(teamInfo.teamId, "team_cleanup")
 
   // Build response
   const parts: string[] = [`Team "${teamInfo.teamName}" cleaned up.`]

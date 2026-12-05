@@ -4,6 +4,7 @@ import { parseTaskResult, formatTaskResult } from "./result-parser"
 import type { EnsembleConfig } from "./config"
 import { getBoardDelta, formatBoardDelta, advanceBoardCursor } from "./board"
 import { getActivePlaybook, formatPlaybookPrompt } from "./playbook"
+import { getMemberParent } from "./family"
 
 /** Truncate a string to maxLen chars, appending "..." if truncated. */
 function truncate(s: string, maxLen: number): string {
@@ -153,8 +154,8 @@ export function buildLeadSystemPrompt(db: Database, teamId: string, config?: Req
 
   lines.push(
     "",
-    "Spawn teammates ONE AT A TIME. Wait for each tool result before spawning the next.",
-    "This avoids git worktree contention. Once all are spawned, wait for their messages.",
+    "Spawn worktree-isolated teammates ONE AT A TIME to avoid git worktree contention; read-only (worktree: false) teammates can be spawned without worktree locking.",
+    "Once all are spawned, wait for their messages.",
     "Read-only agents (explore, plan) automatically skip worktree creation.",
     "For other agents that only need to read, pass worktree: false to avoid unnecessary isolation.",
     "",
@@ -206,9 +207,14 @@ export function buildTeammateSystemPrompt(
   if (!team) return ""
 
   const teamStateMode = config?.systemPromptTeamState ?? "full"
-  const lines = [
-    `You are "${memberName}", a teammate in team "${team.name}". Use team_message to communicate. You MUST send your results to the lead via team_message before stopping.`,
-  ]
+  const parentMember = getMemberParent(db, teamId, memberName)
+  const lines = parentMember !== null
+    ? [
+        `You are "${memberName}", a scoped helper of "${parentMember}" in team "${team.name}". Use team_message within your nuclear family. You MUST send your results to "${parentMember}" via team_message before stopping.`,
+      ]
+    : [
+        `You are "${memberName}", a teammate in team "${team.name}". Use team_message to communicate. You MUST send your results to the lead via team_message before stopping.`,
+      ]
 
   // Deliver pending peer messages addressed to this teammate
   const pendingMessages = db.query(
@@ -236,7 +242,7 @@ export function buildTeammateSystemPrompt(
     for (const msg of pendingMessages) markDelivered(db, msg.id)
   }
 
-  if (teamStateMode === "full" && config?.swarmBoard !== false) {
+  if (teamStateMode === "full" && config?.swarmBoard !== false && parentMember === null) {
     const excludeIds = pendingMessages.map((m) => m.id)
     const delta = getBoardDelta(db, teamId, memberName, { excludeIds })
     const deltaText = formatBoardDelta(delta)
@@ -297,7 +303,8 @@ export function buildTeamCompactionContext(
   ]
 
   if (role === "member" && memberName) {
-    lines.push("IMPORTANT: You MUST send your results to the lead via team_message before stopping.")
+    const reportTarget = getMemberParent(db, teamId, memberName) ?? "lead"
+    lines.push(`IMPORTANT: You MUST send your results to ${reportTarget} via team_message before stopping.`)
 
     // Include original task prompt
     const member = db.query("SELECT prompt FROM team_member WHERE team_id = ? AND name = ?")

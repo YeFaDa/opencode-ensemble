@@ -83,6 +83,7 @@ export async function executeTeamTasksComplete(
     }).catch(() => { /* TUI may not be available */ })
   } catch { log(`tasks-complete:toast:failed`) }
 
+  deps.onStateChange?.(teamInfo.teamId, "task_complete")
   const unblockedMsg = unblocked > 0 ? ` Unblocked ${unblocked} dependent task${unblocked !== 1 ? "s" : ""}.` : ""
   return `Completed task: ${task.content}${unblockedMsg}`
 }

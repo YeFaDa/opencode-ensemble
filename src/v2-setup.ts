@@ -20,8 +20,10 @@ import { TokenBucket } from "./rate-limit"
 import { ActivityBuffer, recordFromToolBefore, recordFromToolAfter } from "./activity"
 import { buildLeadSystemPrompt, buildTeammateSystemPrompt, buildTeamCompactionContext } from "./system-prompt"
 import { startDashboard, type DashboardServer } from "./dashboard"
-import { EnsembleRpc, emitMemberEvent, emitNoticeEvent, emitBoardEvent } from "./v2-rpc"
+import { EnsembleRpc, emitMemberEvent, emitNoticeEvent, emitBoardEvent, emitStateEvent } from "./v2-rpc"
 import { getRecentBoardMessages, makeBoardPreview } from "./board"
+import { getMemberParent } from "./family"
+import { getActivePlaybook } from "./playbook"
 import { isWorktreeInstance } from "./util"
 import { vlog } from "./log"
 
@@ -129,11 +131,12 @@ export async function setupEnsemble(
       teamId,
       memberName,
     ])
-    vlog(`nudge:idle-without-report name=${memberName}`)
+    const reportTarget = getMemberParent(db, teamId, memberName) ?? "lead"
+    vlog(`nudge:idle-without-report name=${memberName} target=${reportTarget}`)
     void deliverPrompt(
       ctx.session as unknown as V2SessionPort,
       sessionId,
-      "[System]: You completed your work but did not report results. Send your findings to the lead via team_message now.",
+      `[System]: You completed your work but did not report results. Send your findings to ${reportTarget} via team_message now.`,
     ).catch((err) => {
       vlog(`nudge:idle-without-report:failed name=${memberName} err=${err instanceof Error ? err.message : String(err)}`)
     })
@@ -224,6 +227,11 @@ export async function setupEnsemble(
     }
   }
 
+  const dashboardPort = options.dashboardPort ?? config.dashboardPort
+  const dashboardUrl = dashboardPort === 0
+    ? null
+    : `http://${config.dashboardHost === "0.0.0.0" ? "localhost" : config.dashboardHost}:${dashboardPort}/`
+
   // RPC bridge for terminal companions (toasts, navigation). Best-effort:
   // a failed registration must not break tools, hooks, or events.
   let rpc: { events: { emit(name: string, data: unknown): Promise<unknown> } } | null = null
@@ -245,14 +253,53 @@ export async function setupEnsemble(
       teamContext: async (input) => {
         const sessionID = (input as { sessionID?: string }).sessionID ?? ""
         const teamInfo = findTeamBySession(db, registry, sessionID)
-        if (!teamInfo) return { team: null, members: [], tasks: { pending: 0, done: 0 }, board: [] }
-        const memberRows = db.query("SELECT name, status, session_id FROM team_member WHERE team_id = ?").all(
-          teamInfo.teamId,
-        ) as Array<{ name: string; status: string; session_id: string }>
+        if (!teamInfo) {
+          return {
+            team: null,
+            dashboardUrl,
+            playbookVersion: null,
+            members: [],
+            tasks: { pending: 0, done: 0 },
+            board: [],
+          }
+        }
+        const teamRow = db
+          .query("SELECT lead_session_id, project_id FROM team WHERE id = ?")
+          .get(teamInfo.teamId) as { lead_session_id: string; project_id: string } | null
+        const now = Date.now()
+        const memberRows = db
+          .query(
+            `SELECT name, status, session_id, parent_member, plan_approval, retry_until, last_nudged_at
+             FROM team_member WHERE team_id = ? ORDER BY time_created ASC`,
+          )
+          .all(teamInfo.teamId) as Array<{
+          name: string
+          status: string
+          session_id: string
+          parent_member: string | null
+          plan_approval: string
+          retry_until: number | null
+          last_nudged_at: number | null
+        }>
+        const inProgressTasks = db
+          .query("SELECT assignee, content FROM team_task WHERE team_id = ? AND status = 'in_progress'")
+          .all(teamInfo.teamId) as Array<{ assignee: string | null; content: string }>
+        const taskByAssignee = new Map<string, string>()
+        for (const t of inProgressTasks) {
+          if (t.assignee && !taskByAssignee.has(t.assignee)) {
+            taskByAssignee.set(t.assignee, t.content)
+          }
+        }
         const members = memberRows.map((m) => ({
           name: m.name,
           status: m.status,
           sessionID: m.session_id,
+          parentMember: m.parent_member,
+          planApproval: m.plan_approval,
+          isRetrying: m.retry_until !== null && m.retry_until > now,
+          retryUntil: m.retry_until,
+          nudged: m.last_nudged_at !== null,
+          task: taskByAssignee.get(m.name) ?? null,
         }))
         const pending = (
           db.query("SELECT COUNT(*) as c FROM team_task WHERE team_id = ? AND status != 'completed'").get(
@@ -271,7 +318,18 @@ export async function setupEnsemble(
           preview: makeBoardPreview(entry.content, 100),
           time: entry.timeCreated,
         }))
-        return { team: teamInfo.teamName, members, tasks: { pending, done }, board }
+        const playbookVersion = teamRow?.project_id
+          ? (getActivePlaybook(db, teamRow.project_id)?.version ?? null)
+          : null
+        return {
+          team: teamInfo.teamName,
+          ...(teamRow?.lead_session_id ? { leadSessionID: teamRow.lead_session_id } : {}),
+          dashboardUrl,
+          playbookVersion,
+          members,
+          tasks: { pending, done },
+          board,
+        }
       },
     })
   } catch (err) {
@@ -352,13 +410,14 @@ export async function setupEnsemble(
     vlog(`system-prompt:injected role=${teamInfo.role} len=${prompt.length}`)
     event.system.push({ type: "text", text: prompt })
     if (teamInfo.role === "member") {
+      const reportTarget = getMemberParent(db, teamInfo.teamId, teamInfo.memberName ?? "") ?? "lead"
       // V2 invokes plugin tools through Code Mode, not direct calls —
       // without this hint teammates attempt direct calls that the runtime
       // rejects with "No tool named team_message is currently available"
       // (seen live 2026-09-14: explore scout denied twice, gave up).
       event.system.push({
         type: "text",
-        text: 'Ensemble tools on this platform are called through the execute tool, e.g. tools.team_message({ to: "lead", text: "..." }). Do not call them directly.',
+        text: `Ensemble tools on this platform are called through the execute tool, e.g. tools.team_message({ to: "${reportTarget}", text: "..." }). Do not call them directly.`,
       })
     }
   })
@@ -398,6 +457,11 @@ export async function setupEnsemble(
         void emitBoardEvent(rpc, event).catch(() => undefined)
       }
     },
+    onStateChange: (teamId, reason) => {
+      if (rpc) {
+        void emitStateEvent(rpc, { teamId, reason }).catch(() => undefined)
+      }
+    },
   }
   await registerV2Tools(ctx.tool, deps)
 
@@ -405,7 +469,6 @@ export async function setupEnsemble(
   // process-global listener, so it is started here but not torn down with this
   // instance: a location release disposes the plugin without re-running setup,
   // and closing the port left the dashboard unreachable until a restart.
-  const dashboardPort = options.dashboardPort ?? config.dashboardPort
   if (dashboardPort !== 0 && !isWorktreeInstance(ctx.location.directory)) {
     dashboard = await startDashboard(db, dashboardPort, {
       activityBuffer,

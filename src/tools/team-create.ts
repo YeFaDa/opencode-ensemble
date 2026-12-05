@@ -52,6 +52,7 @@ export async function executeTeamCreate(
     "INSERT INTO team (id, name, project_id, lead_session_id, status, delegate, time_created, time_updated) VALUES (?, ?, ?, ?, 'active', 0, ?, ?)",
     [id, args.name, projectId, sessionId, now, now]
   )
+  deps.onStateChange?.(id, "team_create")
 
   return `Team "${args.name}" created. You are the lead. Use team_spawn to add teammates.`
 }

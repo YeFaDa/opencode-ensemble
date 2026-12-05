@@ -13,7 +13,19 @@ import tui from "../src/tui"
 type TuiContext = Parameters<typeof tui.setup>[0]
 type TeamContextData = {
   team: string | null
-  members: Array<{ name: string; status: string; sessionID?: string }>
+  leadSessionID?: string
+  dashboardUrl?: string | null
+  playbookVersion?: number | null
+  members: Array<{
+    name: string
+    status: string
+    sessionID?: string
+    parentMember?: string | null
+    planApproval?: string
+    isRetrying?: boolean
+    retryUntil?: number | null
+    nudged?: boolean
+  }>
   tasks: { pending: number; done: number }
   board?: Array<{ seq: number; from: string; to: string | null; preview: string; time: number }>
 }
@@ -120,6 +132,10 @@ function createHarness(readContext: ContextReader) {
       }),
     emitBoard: () =>
       eventHandlers.get("board")?.forEach((handler) => {
+        handler()
+      }),
+    emitState: () =>
+      eventHandlers.get("state")?.forEach((handler) => {
         handler()
       }),
     render: async (
@@ -398,6 +414,52 @@ describe("tui companion (issue #36)", () => {
     },
   )
 
+  test("renders triage badges (plan!, retry, helper hierarchy), back-to-lead, playbook, and state event refresh", async () => {
+    let phase = 0
+    const harness = createHarness(async () => ({
+      team: "alpha",
+      leadSessionID: "lead-session",
+      dashboardUrl: "http://localhost:4848/",
+      playbookVersion: 2,
+      members: [
+        { name: "api", status: "busy", sessionID: "ses-api", planApproval: "pending" },
+        { name: "api-helper", status: "ready", sessionID: "ses-h1", parentMember: "api" },
+        { name: "qa", status: "busy", sessionID: "ses-qa", isRetrying: true, retryUntil: Date.now() + 15_000 },
+      ],
+      tasks: { pending: phase === 0 ? 2 : 0, done: phase === 0 ? 1 : 3 },
+      board: [{ seq: 5, from: "api", to: "lead", preview: "Need plan signoff", time: 1000 }],
+    }))
+    try {
+      // Render from a teammate session so `← lead` back-link appears
+      const initial = await harness.render(0, "ses-api")
+      await nextTurn()
+      harness.release(initial)
+
+      const current = await harness.renderLatest("ses-api")
+      await current.flush()
+      const frame = current.captureCharFrame()
+      expect(frame).toContain("← lead")
+      expect(frame).toContain("plan!")
+      expect(frame).toContain("└ api-helper")
+      expect(frame).toContain("retry ~")
+      expect(frame).toContain("playbook v2")
+      expect(frame).toContain("#5 api→lead: Need plan signoff")
+      expect(findLink(current.renderer.root)?.link?.url).toBe("http://localhost:4848/")
+      harness.release(current)
+
+      // State event refreshes task counts immediately
+      phase = 1
+      harness.emitState()
+      await nextTurn()
+      const updated = await harness.renderLatest("ses-api")
+      await updated.flush()
+      expect(updated.captureCharFrame()).toContain("3/3")
+      harness.release(updated)
+    } finally {
+      harness.dispose()
+    }
+  })
+
   test("disposes the active slot and RPC event subscriptions", () => {
     const harness = createHarness(async () => ({
       team: null,
@@ -408,6 +470,7 @@ describe("tui companion (issue #36)", () => {
     expect(harness.registrations[0]?.disposed).toBe(true)
     expect(harness.unsubscribedEvents).toContain("member")
     expect(harness.unsubscribedEvents).toContain("board")
+    expect(harness.unsubscribedEvents).toContain("state")
     expect(harness.unsubscribedEvents).toContain("view")
   })
 })

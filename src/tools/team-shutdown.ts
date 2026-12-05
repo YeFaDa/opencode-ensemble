@@ -39,6 +39,7 @@ export async function executeTeamShutdown(
   // Second call on an already-requested member → force abort
   if (member.status === "shutdown_requested") {
     await preserveAndAbort(deps, teamInfo.teamId, args.member, member.session_id, member.worktree_branch, preserve)
+    deps.onStateChange?.(teamInfo.teamId, "team_shutdown")
     const status = await getBranchStatus(deps, teamInfo.teamId, args.member, member.worktree_dir, isDirty, commitCount)
     return `Force shut down "${args.member}".${status}`
   }
@@ -55,6 +56,7 @@ export async function executeTeamShutdown(
 
   if (isIdle || force) {
     await preserveAndAbort(deps, teamInfo.teamId, args.member, member.session_id, member.worktree_branch, preserve)
+    deps.onStateChange?.(teamInfo.teamId, "team_shutdown")
     const status = await getBranchStatus(deps, teamInfo.teamId, args.member, member.worktree_dir, isDirty, commitCount)
     return `Teammate "${args.member}" has been shut down.${status}`
   }

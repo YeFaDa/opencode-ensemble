@@ -82,4 +82,17 @@ describe("enrichToolError (issue #39)", () => {
     expect(enrichToolError("shell", {}, { cmd: "ls" })).toBe(false)
     expect(enrichToolError("shell", { message: 123 }, { cmd: "ls" })).toBe(false)
   })
+
+  test("detects common parameter aliases on team_* tools", () => {
+    expect(detectArgFumble("team_message", { to: "alice", message: "hi" })).toBe("message")
+    expect(detectArgFumble("team_message", { recipient: "alice", text: "hi" })).toBe("recipient")
+    expect(detectArgFumble("team_broadcast", { content: "all hands" })).toBe("content")
+    expect(detectArgFumble("team_shutdown", { name: "alice" })).toBe("name")
+    expect(detectArgFumble("team_claim", { id: "task_1" })).toBe("id")
+    expect(detectArgFumble("team_spawn", { name: "a", task: "do x" })).toBe("task")
+
+    const err = new Error("Validation error")
+    expect(enrichToolError("team_message", err, { to: "alice", message: "hi" })).toBe(true)
+    expect(err.message).toContain('"text"')
+  })
 })

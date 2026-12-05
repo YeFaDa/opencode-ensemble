@@ -55,9 +55,17 @@ Spawn teammates only for independent, verifiable work. A good Ensemble team has 
 | QA | `build` | `true` | strong model, e.g. `anthropic/claude-opus-4-7` | Tests, fixtures, regression coverage |
 | Reviewer | `explore` | `false` | e.g. `openai/gpt-5-mini` | Diff review, risk review, missed-test review |
 
-Model IDs are examples — verify current IDs with your provider. Match cost to the task: cheap models in bulk for scouts and reviewers, smart expensive models for builders doing tricky work, different providers per role if that suits. Always pass an explicit `model` on `team_spawn`: an omitted model falls back to the server default, which may be paid or misconfigured.
+Model IDs are examples — verify current IDs with your provider. Match cost to the task: cheap models in bulk for scouts and reviewers, smart expensive models for builders doing tricky work, different providers per role if that suits. If `model` is omitted on `team_spawn`, the teammate inherits the lead's current model (falling back to the host default only when unknown); pass `model` explicitly whenever you want a cheaper or specialized model per role.
 
 Start with two or three teammates. Add more only when the work has more independent slices than active teammates.
+
+## Swarm Mode Features
+
+- **Shared Swarm Board & `@mention` routing**: Public `team_message` / `team_broadcast` posts land on the shared Swarm Board (`#seq`) visible in the TUI sidebar and dashboard; mentioning `@name` notifies that peer automatically.
+- **Mid-turn steering (`immediate: true`)**: Pass `immediate: true` on `team_message` or `team_broadcast` to steer a busy recipient immediately mid-turn (or re-engage a completed peer within the peer-exchange budget).
+- **Pointer-based reading (`team_results`)**: When a Swarm Board digest truncates a long message, fetch it cleanly via `team_results({ seq })` or `team_results({ since_seq })` without draining unrelated inbox items.
+- **Nuclear-family helpers (`helper: true`)**: Top-level writable workers can spawn and shut down scoped helpers (`team_spawn({ ..., helper: true })`) whose messages stay private to their parent worker and sibling helpers.
+- **Continual Playbook**: `team_cleanup` automatically distills trajectory lessons into versioned project playbook snapshots injected into future teams in the same project.
 
 ## Load References As Needed
 
@@ -72,7 +80,7 @@ Start with two or three teammates. Add more only when the work has more independ
 - Do not invent task IDs. `team_tasks_add` generates IDs; use the IDs returned by earlier calls when setting `depends_on` or `claim_task`.
 - Keep teammate prompts short. The plugin already injects team role, allowed tools, worktree context, and the required task-result format.
 - Do not give teammates vague prompts like "fix the bug" or "work on tests".
-- Do not ask teammates to use lead-only tools such as `team_spawn`, `team_shutdown`, `team_merge`, or `team_cleanup`.
+- Do not ask teammates to use lead-only tools such as `team_merge` or `team_cleanup` (top-level writable workers may use `team_spawn({ helper: true })` and `team_shutdown` only for their own scoped helpers).
 - Do not tell teammates to report only in plain text. They must use `team_message`.
 - Do not merge a teammate branch without reading its result and inspecting the diff.
 - Do not call the work complete until the repository's verification commands pass or you have clearly reported the blocker.
@@ -119,6 +127,6 @@ team_spawn({
   model: "anthropic/claude-opus-4-7",
   plan_approval: true,
   claim_task: "task_def456",
-  prompt: "Use scout's findings to implement only the idempotency guard. Commit your work and send a task-result message with files changed and tests run.",
+  prompt: "Use scout's findings to implement only the idempotency guard. Send a task-result message with files changed and tests run.",
 })
 ```

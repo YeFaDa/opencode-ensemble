@@ -24,6 +24,14 @@ export async function emitBoardEvent(
   await registration.events.emit("board", data)
 }
 
+/** Publish a team/task/cleanup state change event for companions. */
+export async function emitStateEvent(
+  registration: RpcEmitter,
+  data: { teamId: string; reason: string },
+): Promise<void> {
+  await registration.events.emit("state", data)
+}
+
 /** Publish a toast payload for companions. */
 export async function emitNoticeEvent(
   registration: RpcEmitter,

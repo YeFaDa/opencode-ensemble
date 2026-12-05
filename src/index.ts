@@ -462,7 +462,7 @@ const plugin: Plugin = async (input) => {
           prompt: tool.schema.string().describe("Task instructions for the teammate"),
           model: tool.schema.string().optional().describe("Model in provider/model format (optional, uses default)"),
           claim_task: tool.schema.string().optional().describe("Task ID to auto-claim for this teammate (optional)"),
-          worktree: tool.schema.boolean().default(true).describe("Create a git worktree for file isolation (default: true, set false for read-only agents)"),
+          worktree: tool.schema.boolean().optional().describe("Create a git worktree for file isolation (defaults to true for top-level writable teammates, false for read-only agents and helpers)"),
           plan_approval: tool.schema.boolean().default(false).describe("Require teammate to send a plan for approval before writing files (default: false)"),
           helper: tool.schema.boolean().optional().describe("Spawn a scoped helper inside your nuclear family (top-level workers may pass helper: true)."),
         },
@@ -475,10 +475,9 @@ const plugin: Plugin = async (input) => {
 
       team_message: tool({
         description: "Send a message to a specific teammate or to the lead. Use 'lead' to message the team lead. " +
-          "Pass immediate: true to steer a busy recipient mid-turn instead of queueing. " +
+          "Pass immediate: true (any member) to steer a busy recipient mid-turn or re-engage a completed peer within the peer-exchange budget. " +
           "Public messages post to the shared Swarm Board and route @mentions automatically. " +
-          "Lead only: pass 'model' (provider/model) to update a teammate's model in-place — it applies on their next turn. " +
-          "When updating a model, 'text' is optional; omit it to change the model without sending a message.",
+          "Lead only: pass force: true to override the completed-teammate guard regardless of budget, or pass 'model' (provider/model) to update a teammate's model in-place.",
         args: {
           to: tool.schema.string().describe("Recipient name ('lead' or teammate name)"),
           text: tool.schema.string().optional().describe("Message content (max 10KB). Optional only when 'model' is provided."),

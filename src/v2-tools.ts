@@ -107,7 +107,7 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
           prompt: str("Task instructions for the teammate"),
           model: str("Model in provider/model format (optional, uses default)"),
           claim_task: str("Task ID to auto-claim for this teammate (optional)"),
-          worktree: bool("Create a git worktree for file isolation (default: true, set false for read-only agents)", true),
+          worktree: { type: "boolean", description: "Create a git worktree for file isolation (defaults to true for top-level writable teammates, false for read-only agents and helpers)" },
           plan_approval: bool("Require teammate to send a plan for approval before writing files (default: false)", false),
           helper: bool("Spawn a scoped read-only/shared-dir helper inside your nuclear family (workers may pass helper: true).", false),
         },
@@ -121,9 +121,9 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
       name: "team_message",
       description:
         "Send a message to a specific teammate or to the lead. Use 'lead' to message the team lead. " +
-        "Pass immediate: true to steer a busy recipient mid-turn instead of queueing. " +
+        "Pass immediate: true (any member) to steer a busy recipient mid-turn or re-engage a completed peer within the peer-exchange budget. " +
         "Public messages post to the shared Swarm Board and route @mentions automatically. " +
-        "Lead only: pass 'model' (provider/model) to update a teammate's model in-place.",
+        "Lead only: pass force: true to override the completed-teammate guard regardless of budget, or pass 'model' (provider/model) to update a teammate's model in-place.",
       input: {
         type: "object",
         properties: {

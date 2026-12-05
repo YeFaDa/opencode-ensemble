@@ -367,12 +367,20 @@ export async function executeTeamSpawn(
         `Your agent type is "${agent}".`,
       ]
 
-  // Show other teammates so this agent knows who to message
-  const otherMembers = deps.db.query(
-    "SELECT name FROM team_member WHERE team_id = ? AND name != ? AND status NOT IN ('shutdown', 'error')"
-  ).all(teamInfo.teamId, args.name) as Array<{ name: string }>
+  // Show only members within this agent's communication scope
+  const otherMembers = parentMember !== null
+    ? (deps.db.query(
+        "SELECT name FROM team_member WHERE team_id = ? AND name != ? AND (name = ? OR parent_member = ?) AND status NOT IN ('shutdown', 'error')",
+      ).all(teamInfo.teamId, args.name, parentMember, parentMember) as Array<{ name: string }>)
+    : (deps.db.query(
+        "SELECT name FROM team_member WHERE team_id = ? AND name != ? AND parent_member IS NULL AND status NOT IN ('shutdown', 'error')",
+      ).all(teamInfo.teamId, args.name) as Array<{ name: string }>)
   if (otherMembers.length > 0) {
-    context.push(`Other teammates: ${otherMembers.map(m => m.name).join(", ")}`)
+    context.push(
+      parentMember !== null
+        ? `Nuclear family: ${otherMembers.map(m => m.name).join(", ")}`
+        : `Other teammates: ${otherMembers.map(m => m.name).join(", ")}`,
+    )
   }
 
   if (worktreeBranch && worktreeDir && !workspaceId) {
@@ -404,58 +412,89 @@ export async function executeTeamSpawn(
     )
   }
 
+  const reportTarget = parentMember ?? "lead"
+  const reportLabel = parentMember !== null ? `"${parentMember}"` : "the lead"
+  const msgDesc = parentMember !== null
+    ? `- team_message: send a message to ${reportLabel} or sibling helpers`
+    : "- team_message: send a message to the lead or another teammate"
+  const bcDesc = parentMember !== null
+    ? "- team_broadcast: send a message to your nuclear family"
+    : "- team_broadcast: send a message to all team members"
+
   if (isReadOnly) {
     context.push(
       "", "Tools available to you:",
-      "- team_message: send a message to the lead or another teammate",
-      "- team_broadcast: send a message to all team members",
+      msgDesc,
+      bcDesc,
       "- team_tasks_list: view the shared team task board",
+      parentMember !== null
+        ? "- team_results: retrieve full unread messages"
+        : "- team_results: retrieve unread inbox or fetch a Swarm Board entry by seq/since_seq",
+      "- team_status: view team members and task summary",
+      "- team_view: inspect another member's session",
     )
   } else {
     context.push(
       "", "Tools available to you:",
-      "- team_message: send a message to the lead or another teammate",
-      "- team_broadcast: send a message to all team members",
+      msgDesc,
+      bcDesc,
       "- team_tasks_list: view the shared team task board",
       "- team_tasks_add: add tasks to the shared board",
       "- team_tasks_complete: mark a task complete on the shared board",
       "- team_claim: claim a pending task from the shared board",
+      parentMember !== null
+        ? "- team_results: retrieve full unread messages"
+        : "- team_results: retrieve unread inbox or fetch a Swarm Board entry by seq/since_seq",
+      "- team_status: view team members and task summary",
+      "- team_view: inspect another member's session",
     )
+    if (parentMember === null && deps.config.allowWorkerHelpers !== false) {
+      context.push("- team_spawn (helper: true) / team_shutdown: spawn or stop a scoped helper inside your nuclear family")
+    }
   }
 
   // Collaboration guidance for peer-to-peer communication
-  if (otherMembers.length > 0) {
+  if (parentMember !== null) {
     context.push(
       "",
       "Collaboration:",
-      "- Check team_tasks_list to see what other teammates are working on.",
-      "- If you need information another teammate has, message them directly via team_message.",
-      "- If you discover something relevant to another teammate's task, share it with them.",
-      "- Use team_broadcast for updates that affect the whole team.",
-      "- Keep peer messages focused and actionable — coordinate, don't chat.",
+      `- Your messages stay private to your nuclear family ("${parentMember}" and sibling helpers).`,
+      `- Pass immediate: true on team_message to steer "${parentMember}" mid-turn if urgent.`,
+      "- Own your slice end-to-end as a focused single-agent loop — share concrete facts, decisions, or blockers rather than chatter.",
+    )
+  } else {
+    if (otherMembers.length > 0) {
+      context.push(
+        "",
+        "Collaboration:",
+        "- Check team_tasks_list to see what other teammates are working on.",
+        "- If you need information another teammate has, message them directly via team_message.",
+        "- If you discover something relevant to another teammate's task, share it with them.",
+        "- Use team_broadcast for updates that affect the whole team.",
+        "- Keep peer messages focused and actionable — coordinate, don't chat.",
+      )
+    }
+    context.push(
+      "- All team_message / team_broadcast posts appear on the shared Swarm Board; pass immediate: true when steering a busy teammate or reporting an urgent blocker, and use @name to loop in peers directly.",
+      "- Own your slice end-to-end as a focused single-agent loop — share concrete facts, decisions, or blockers rather than chatter.",
     )
   }
-  context.push(
-    "- All team_message / team_broadcast posts appear on the shared Swarm Board; pass immediate: true when steering a busy teammate or reporting an urgent blocker, and use @name to loop in peers directly.",
-    "- Own your slice end-to-end as a focused single-agent loop — share concrete facts, decisions, or blockers rather than chatter.",
-  )
 
   context.push("", "When you finish your task:")
   if (!isReadOnly && worktreeBranch) {
     context.push(`1. Commit your changes: git add -A && git commit -m "your summary"`)
     context.push("2. If you claimed a task, mark it complete using team_tasks_complete.")
     context.push(
-      "3. Send ONE message to the lead using team_message with this format:",
+      `3. Send ONE message to ${reportLabel} using team_message with this format:`,
     )
   } else if (!isReadOnly) {
     context.push("1. If you claimed a task, mark it complete using team_tasks_complete.")
     context.push(
-      "2. Send ONE message to the lead using team_message with this format:",
+      `2. Send ONE message to ${reportLabel} using team_message with this format:`,
     )
   } else {
-    const reportTarget = parentMember ?? "lead"
     context.push(
-      `1. Send ONE message to ${reportTarget} using team_message with this format:`,
+      `1. Send ONE message to ${reportLabel} using team_message with this format:`,
     )
   }
   context.push(
@@ -473,8 +512,7 @@ export async function executeTeamSpawn(
     `${lastStep}. STOP. Do not send follow-up confirmations, status updates, or 'standing by' messages.`,
     "",
     "If you are blocked:",
-    "- Send ONE message to the lead via team_message describing the specific blocker.",
-    "- Do NOT attempt workarounds or make assumptions. Wait for the lead's response.",
+    `- Send ONE message to ${reportLabel} via team_message describing the specific blocker (pass immediate: true if urgent) and wait for ${reportTarget}'s guidance rather than guessing.`,
     "",
     "Your plain text output is NOT visible to the team. You MUST use team_message to communicate.",
   )
@@ -566,6 +604,7 @@ export async function executeTeamSpawn(
     : claimWarning ? ` (could not claim task: ${claimWarning})` : ""
   // Reset circuit breaker on success
   spawnFailures.delete(teamInfo.teamId)
+  deps.onStateChange?.(teamInfo.teamId, "team_spawn")
   log(`spawn:done name=${args.name} sessionId=${childSessionId}`)
   return `Teammate "${args.name}" spawned (agent: ${agent})${branchInfo}${isolationInfo}${planInfo}${claimInfo}. They are working on: ${args.prompt.slice(0, 120)}${args.prompt.length > 120 ? "..." : ""}`
 }

@@ -31,6 +31,8 @@ export interface ToolDeps {
   progressTracker: ProgressTracker
   /** Optional callback invoked when a public Swarm Board message is persisted. */
   onBoardEvent?: (event: BoardEventPayload) => void
+  /** Optional callback invoked when team/task/plan/cleanup state changes. */
+  onStateChange?: (teamId: string, reason: string) => void
 }
 
 /** A single permission rule for session-level enforcement. */

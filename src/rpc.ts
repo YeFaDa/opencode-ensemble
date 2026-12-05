@@ -34,6 +34,9 @@ export const EnsembleRpc = Rpc.define({
         type: "object",
         properties: {
           team: { type: ["string", "null"] },
+          leadSessionID: { type: "string" },
+          dashboardUrl: { type: ["string", "null"] },
+          playbookVersion: { type: ["number", "null"] },
           members: {
             type: "array",
             items: {
@@ -42,6 +45,12 @@ export const EnsembleRpc = Rpc.define({
                 name: { type: "string" },
                 status: { type: "string" },
                 sessionID: { type: "string" },
+                parentMember: { type: ["string", "null"] },
+                planApproval: { type: "string" },
+                isRetrying: { type: "boolean" },
+                retryUntil: { type: ["number", "null"] },
+                nudged: { type: "boolean" },
+                task: { type: ["string", "null"] },
               },
               required: ["name", "status"],
               additionalProperties: false,
@@ -102,6 +111,17 @@ export const EnsembleRpc = Rpc.define({
           preview: { type: "string" },
         },
         required: ["teamId", "seq", "from", "to", "preview"],
+        additionalProperties: false,
+      },
+    },
+    state: {
+      schema: {
+        type: "object",
+        properties: {
+          teamId: { type: "string" },
+          reason: { type: "string" },
+        },
+        required: ["teamId", "reason"],
         additionalProperties: false,
       },
     },

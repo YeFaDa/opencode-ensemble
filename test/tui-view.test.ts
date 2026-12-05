@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import {
+  displayWidth,
   formatBoardLine,
   getLayoutWidth,
   isPrimaryLinkActivation,
+  orderMembersHierarchy,
   summarizeMembers,
+  truncateDisplayWidth,
   type SidebarMember,
 } from "../src/tui-view"
 
@@ -51,7 +54,7 @@ describe("tui-view helpers (issue #36)", () => {
     expect(getLayoutWidth(undefined)).toBeUndefined()
   })
 
-  test("formatBoardLine formats sender, target, and truncates to maxWidth", () => {
+  test("formatBoardLine formats #seq, sender, target, and truncates by display width", () => {
     const line = formatBoardLine({
       seq: 3,
       from: "alice",
@@ -59,12 +62,32 @@ describe("tui-view helpers (issue #36)", () => {
       preview: "Found race condition in checkout webhook",
       time: 1000,
     })
-    expect(line).toBe("alice→api-dev: Found race condition in checkout webhook")
+    expect(line).toBe("#3 alice→api-dev: Found race condition in checkout webhook")
     const clipped = formatBoardLine(
       { seq: 4, from: "qa", to: null, preview: "All regression tests passed cleanly", time: 1001 },
       24,
     )
-    expect(clipped.length).toBeLessThanOrEqual(24)
+    expect(displayWidth(clipped)).toBeLessThanOrEqual(24)
     expect(clipped.endsWith("…")).toBe(true)
+
+    // CJK wide-char truncation stays within terminal column budget
+    const cjkClipped = truncateDisplayWidth("中文测试边界宽度不会溢出", 10)
+    expect(displayWidth(cjkClipped)).toBeLessThanOrEqual(10)
+    expect(cjkClipped.endsWith("…")).toBe(true)
+  })
+
+  test("orderMembersHierarchy groups helpers directly beneath their parent", () => {
+    const ordered = orderMembersHierarchy([
+      { name: "api", status: "busy", parentMember: null },
+      { name: "qa-helper", status: "ready", parentMember: "qa" },
+      { name: "qa", status: "busy", parentMember: null },
+      { name: "api-helper", status: "busy", parentMember: "api" },
+    ])
+    expect(ordered.map((o) => [o.member.name, o.depth])).toEqual([
+      ["api", 0],
+      ["api-helper", 1],
+      ["qa", 0],
+      ["qa-helper", 1],
+    ])
   })
 })

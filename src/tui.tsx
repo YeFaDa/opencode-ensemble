@@ -4,6 +4,7 @@ import { RGBA, TextAttributes } from "@opentui/core"
 import type {
   CliRenderer,
   TextNodeRenderable,
+  TextRenderable,
 } from "@opentui/core"
 import { onCleanup, onMount } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
@@ -13,16 +14,21 @@ import {
   formatBoardLine,
   getLayoutWidth,
   isPrimaryLinkActivation,
+  orderMembersHierarchy,
   type LayoutMeasureNode,
   type SidebarBoardEntry,
+  type SidebarMember,
 } from "./tui-view"
 
-const DASHBOARD_URL = "http://localhost:4747/"
+const DEFAULT_DASHBOARD_URL = "http://localhost:4747/"
 
 /** Team context shape from the server bridge. */
 interface TeamContextData {
   team: string | null
-  members: Array<{ name: string; status: string; sessionID?: string }>
+  leadSessionID?: string
+  dashboardUrl?: string | null
+  playbookVersion?: number | null
+  members: SidebarMember[]
   tasks: { pending: number; done: number }
   board?: SidebarBoardEntry[]
 }
@@ -38,7 +44,7 @@ type RpcClient = {
     options?: { location?: unknown },
   ): Promise<TeamContextData>
   events: {
-    on(name: "member" | "board" | "view", handler: (event: { data: unknown }) => void): () => void
+    on(name: "member" | "board" | "state" | "view", handler: (event: { data: unknown }) => void): () => void
   }
 }
 
@@ -56,7 +62,7 @@ interface SidebarTheme {
 }
 
 /** Open the Ensemble dashboard in the user's default browser. */
-function openDashboard(): void {
+function openDashboard(url: string): void {
   const command =
     process.platform === "darwin"
       ? "open"
@@ -65,8 +71,8 @@ function openDashboard(): void {
         : "xdg-open"
   const args =
     process.platform === "win32"
-      ? ["/c", "start", "", DASHBOARD_URL]
-      : [DASHBOARD_URL]
+      ? ["/c", "start", "", url]
+      : [url]
   const child = spawn(command, args, { detached: true, stdio: "ignore" })
   child.on("error", (error) =>
     console.error("Unable to open Ensemble dashboard:", error),
@@ -74,8 +80,11 @@ function openDashboard(): void {
   child.unref()
 }
 
-function statusColor(status: string, theme: SidebarTheme): RGBA {
-  switch (status) {
+function statusColor(member: SidebarMember, theme: SidebarTheme): RGBA {
+  if (member.planApproval === "pending" || member.isRetrying || (member.status === "busy" && member.nudged)) {
+    return theme.text.feedback.warning.base
+  }
+  switch (member.status) {
     case "busy":
       return theme.text.feedback.info.base
     case "shutdown_requested":
@@ -89,8 +98,17 @@ function statusColor(status: string, theme: SidebarTheme): RGBA {
   }
 }
 
-function statusLabel(status: string): string {
-  switch (status) {
+function statusLabel(member: SidebarMember): string {
+  if (member.planApproval === "pending") return "plan!"
+  if (member.isRetrying) {
+    if (member.retryUntil && member.retryUntil > Date.now()) {
+      const secs = Math.max(1, Math.round((member.retryUntil - Date.now()) / 1000))
+      return `retry ~${secs}s`
+    }
+    return "retry"
+  }
+  if (member.status === "busy" && member.nudged) return "stalled?"
+  switch (member.status) {
     case "busy":
       return "working"
     case "ready":
@@ -100,7 +118,7 @@ function statusLabel(status: string): string {
     case "shutdown":
       return "done"
     default:
-      return status
+      return member.status
   }
 }
 
@@ -117,6 +135,9 @@ function sameSnapshot(
   const nextBoard = next.board ?? []
   return (
     previous.team === next.team &&
+    previous.leadSessionID === next.leadSessionID &&
+    previous.dashboardUrl === next.dashboardUrl &&
+    previous.playbookVersion === next.playbookVersion &&
     previous.tasks.done === next.tasks.done &&
     previous.tasks.pending === next.tasks.pending &&
     previous.members.length === next.members.length &&
@@ -124,7 +145,11 @@ function sameSnapshot(
       (member, index) =>
         member.name === next.members[index]?.name &&
         member.status === next.members[index]?.status &&
-        member.sessionID === next.members[index]?.sessionID,
+        member.sessionID === next.members[index]?.sessionID &&
+        member.parentMember === next.members[index]?.parentMember &&
+        member.planApproval === next.members[index]?.planApproval &&
+        member.isRetrying === next.members[index]?.isRetrying &&
+        member.nudged === next.members[index]?.nudged,
     ) &&
     prevBoard.length === nextBoard.length &&
     prevBoard.every(
@@ -138,6 +163,7 @@ function sameSnapshot(
 /** Render the sidebar from a snapshot, without async reactive dependencies. */
 function TeamSidebar(props: {
   snapshot: SidebarSnapshot | undefined
+  activeSessionID: string
   barWidth: number
   sidebarWidth: number | undefined
   onBarWidthMeasured: (width: number, sidebarWidth: number) => void
@@ -147,9 +173,19 @@ function TeamSidebar(props: {
 }) {
   let sidebarBox: LayoutMeasureNode | undefined
   let teamLink: TextNodeRenderable | undefined
+  let leadBackText: TextRenderable | undefined
   const context = () => props.snapshot?.context
   const team = () => context()?.team
+  const dashboardUrl = () => {
+    const raw = context()?.dashboardUrl
+    return raw === undefined ? DEFAULT_DASHBOARD_URL : raw
+  }
   const boardEntries = () => (context()?.board ?? []).slice(-5)
+  const orderedMembers = () => orderMembersHierarchy(context()?.members ?? [])
+  const showBackToLead = () => {
+    const leadId = context()?.leadSessionID
+    return Boolean(team() && leadId && props.activeSessionID && leadId !== props.activeSessionID)
+  }
   const totalTasks = () => {
     const tasks = context()?.tasks
     return (tasks?.done ?? 0) + (tasks?.pending ?? 0)
@@ -211,8 +247,9 @@ function TeamSidebar(props: {
         <text
           fg={props.theme.text.muted}
           onMouseUp={(event: { button: number; isDragging?: boolean }) => {
-            if (team() && isPrimaryLinkActivation(event)) {
-              openDashboard()
+            const url = dashboardUrl()
+            if (team() && url && isPrimaryLinkActivation(event)) {
+              openDashboard(url)
             }
           }}
           onMouseOver={() => setTeamLinkHover(true)}
@@ -222,40 +259,80 @@ function TeamSidebar(props: {
           {props.snapshot?.unavailable
             ? "unavailable"
             : team()
-              ? (
-                  <a
-                    ref={(node) => (teamLink = node)}
-                    href={DASHBOARD_URL}
-                  >
-                    {team()}
-                  </a>
-                )
+              ? dashboardUrl()
+                ? (
+                    <a
+                      ref={(node) => (teamLink = node)}
+                      href={dashboardUrl()!}
+                    >
+                      {team()}
+                    </a>
+                  )
+                : team()
               : "no active team"}
         </text>
       </box>
-      {(context()?.members ?? []).map((member) => (
-        <box
-          flexDirection="row"
-          justifyContent="space-between"
-          width="100%"
-          alignItems="center"
+      {showBackToLead() ? (
+        <text
+          ref={(node) => (leadBackText = node as unknown as TextRenderable)}
+          fg={props.theme.text.feedback.info.base}
           onMouseUp={(event: { button: number; isDragging?: boolean }) => {
-            if (member.sessionID && isPrimaryLinkActivation(event)) {
-              props.onSelectSession(member.sessionID)
+            const leadId = context()?.leadSessionID
+            if (leadId && isPrimaryLinkActivation(event)) {
+              props.onSelectSession(leadId)
             }
           }}
+          onMouseOver={() => {
+            if (leadBackText) leadBackText.attributes = TextAttributes.UNDERLINE
+          }}
+          onMouseOut={() => {
+            if (leadBackText) leadBackText.attributes = TextAttributes.NONE
+          }}
         >
-          <box flexDirection="row" alignItems="center">
-            <text fg={statusColor(member.status, props.theme)}>●</text>
-            <text fg={member.status === "ready" ? props.theme.text.muted : props.theme.text.base}>
-              {" "}{member.name}
+          ← lead
+        </text>
+      ) : null}
+      {orderedMembers().map(({ member, depth }) => {
+        let nameText: TextRenderable | undefined
+        const prefix = depth === 1 ? "└ " : " "
+        const label = statusLabel(member)
+        const badgeColor =
+          member.planApproval === "pending" || member.isRetrying || (member.status === "busy" && member.nudged)
+            ? props.theme.text.feedback.warning.base
+            : props.theme.text.muted
+        return (
+          <box
+            flexDirection="row"
+            justifyContent="space-between"
+            width="100%"
+            alignItems="center"
+            onMouseUp={(event: { button: number; isDragging?: boolean }) => {
+              if (member.sessionID && isPrimaryLinkActivation(event)) {
+                props.onSelectSession(member.sessionID)
+              }
+            }}
+            onMouseOver={() => {
+              if (nameText && member.sessionID) nameText.attributes = TextAttributes.UNDERLINE
+            }}
+            onMouseOut={() => {
+              if (nameText) nameText.attributes = TextAttributes.NONE
+            }}
+          >
+            <box flexDirection="row" alignItems="center">
+              <text fg={statusColor(member, props.theme)}>●</text>
+              <text
+                ref={(node) => (nameText = node as unknown as TextRenderable)}
+                fg={member.status === "ready" ? props.theme.text.muted : props.theme.text.base}
+              >
+                {prefix}{member.name}
+              </text>
+            </box>
+            <text fg={badgeColor}>
+              {label}
             </text>
           </box>
-          <text fg={props.theme.text.muted}>
-            {statusLabel(member.status)}
-          </text>
-        </box>
-      ))}
+        )
+      })}
       {team() ? (
         <text
           width="100%"
@@ -272,6 +349,11 @@ function TeamSidebar(props: {
             {" "}
             {context()?.tasks.done ?? 0}/{totalTasks()}
           </span>
+        </text>
+      ) : null}
+      {team() && context()?.playbookVersion ? (
+        <text fg={props.theme.text.muted}>
+          playbook v{context()?.playbookVersion}
         </text>
       ) : null}
       {boardEntries().length > 0 ? (
@@ -298,9 +380,9 @@ function TeamSidebar(props: {
 /**
  * Terminal companion for opencode-ensemble (issue #36).
  *
- * The sidebar shows live member status, task progress, and the live Swarm Board.
- * Clicking a member row or calling team_view(navigate: true) switches to that
- * teammate's session.
+ * The sidebar shows live member triage status (plan approvals, retries, stalls,
+ * helper hierarchy), task progress, active playbook version, and the live Swarm Board.
+ * Clicking a member row or `← lead` switches to that session.
  */
 export default Plugin.define({
   id: "ensemble.tui",
@@ -376,6 +458,7 @@ export default Plugin.define({
           return (
             <TeamSidebar
               snapshot={snapshots.get(sessionID)}
+              activeSessionID={sessionID}
               barWidth={barWidths.get(sessionID) ?? 1}
               sidebarWidth={sidebarWidths.get(sessionID)}
               onBarWidthMeasured={(width, measuredSidebarWidth) => {
@@ -411,6 +494,7 @@ export default Plugin.define({
 
     const offMember = rpc.events.on("member", refreshActiveSession)
     const offBoard = rpc.events.on("board", refreshActiveSession)
+    const offState = rpc.events.on("state", refreshActiveSession)
     const timer = setInterval(refreshActiveSession, 10_000)
     registerSidebar()
 
@@ -420,6 +504,7 @@ export default Plugin.define({
       offView()
       offMember()
       offBoard()
+      offState()
       offSidebar?.()
     }
   },

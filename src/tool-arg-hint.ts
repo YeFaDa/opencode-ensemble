@@ -2,43 +2,60 @@
  * Weak-model tool-argument fumble detection and error hints (issue #39).
  *
  * Some models trained on other harness conventions call OpenCode's built-in
- * tools with aliased parameter names (e.g. `cmd` instead of the `shell`
- * tool's `command`). OpenCode V2 rejects the call with a generic validation
- * error that the model may fail to act on. This module detects that exact
- * dead-call shape and produces an explicit hint appended to the error so
- * the model can self-correct. Arguments are never rewritten — the model
- * stays in the correction loop.
- *
- * V2 only: on V1, argument validation happens at the model-stream parse
- * level, so tool hooks never see the failed call (see issue #39 triage).
+ * or Ensemble tools with aliased parameter names (e.g. `cmd` instead of `command`,
+ * `message` instead of `text`). OpenCode V2 rejects the call with a generic
+ * validation error that the model may fail to act on. This module detects that
+ * exact dead-call shape and produces an explicit hint appended to the error so
+ * the model can self-correct. Arguments are never rewritten — the model stays
+ * in the correction loop.
  */
 
-/**
- * Canonical parameter plus the aliases weak models emit for it. Only the
- * confirmed failure mode is listed; extend per-tool as reports come in.
- */
-const ARG_ALIASES: Readonly<Record<string, { param: string; aliases: readonly string[] }>> = {
-  shell: { param: "command", aliases: ["cmd", "bash", "script"] },
+interface ArgAliasRule {
+  param: string
+  aliases: readonly string[]
+}
+
+const ARG_ALIASES: Readonly<Record<string, readonly ArgAliasRule[]>> = {
+  shell: [{ param: "command", aliases: ["cmd", "bash", "script"] }],
+  team_message: [
+    { param: "text", aliases: ["message", "content", "body", "msg"] },
+    { param: "to", aliases: ["recipient", "member", "target", "receiver"] },
+  ],
+  team_broadcast: [{ param: "text", aliases: ["message", "content", "body", "msg"] }],
+  team_shutdown: [{ param: "member", aliases: ["name", "teammate", "agent", "worker"] }],
+  team_merge: [{ param: "member", aliases: ["name", "teammate", "agent", "worker"] }],
+  team_view: [{ param: "member", aliases: ["name", "teammate", "agent", "worker"] }],
+  team_tasks_complete: [{ param: "task_id", aliases: ["id", "taskId", "task"] }],
+  team_claim: [{ param: "task_id", aliases: ["id", "taskId", "task"] }],
+  team_spawn: [
+    { param: "prompt", aliases: ["task", "instructions", "message"] },
+    { param: "name", aliases: ["member", "teammate"] },
+  ],
+}
+
+function matchArgFumble(tool: string, input: unknown): { param: string; alias: string } | null {
+  const rules = ARG_ALIASES[tool]
+  if (!rules) return null
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return null
+  const args = input as Record<string, unknown>
+  for (const rule of rules) {
+    if (rule.param in args) continue
+    for (const alias of rule.aliases) {
+      const value = args[alias]
+      if (typeof value === "string" && value !== "") {
+        return { param: rule.param, alias }
+      }
+    }
+  }
+  return null
 }
 
 /**
  * Return the alias a weak model used instead of the tool's canonical
- * parameter, or null when the input is not a recognized fumble. A fumble is
- * only recognized when the canonical parameter is absent and a known alias
- * is present as a non-empty string — i.e. only on calls that are already
- * guaranteed to fail validation.
+ * parameter, or null when the input is not a recognized fumble.
  */
 export function detectArgFumble(tool: string, input: unknown): string | null {
-  const entry = ARG_ALIASES[tool]
-  if (!entry) return null
-  if (input === null || typeof input !== "object" || Array.isArray(input)) return null
-  const args = input as Record<string, unknown>
-  if (entry.param in args) return null
-  for (const alias of entry.aliases) {
-    const value = args[alias]
-    if (typeof value === "string" && value !== "") return alias
-  }
-  return null
+  return matchArgFumble(tool, input)?.alias ?? null
 }
 
 /**
@@ -46,14 +63,12 @@ export function detectArgFumble(tool: string, input: unknown): string | null {
  * not a recognized fumble.
  */
 export function buildArgHint(tool: string, input: unknown): string | null {
-  const entry = ARG_ALIASES[tool]
-  if (!entry) return null
-  const alias = detectArgFumble(tool, input)
-  if (!alias) return null
+  const match = matchArgFumble(tool, input)
+  if (!match) return null
   return (
-    `Hint: the "${tool}" tool has no "${alias}" parameter. The correct parameter ` +
-    `name is "${entry.param}" — call the tool again with the same arguments, ` +
-    `moving the "${alias}" value into "${entry.param}".`
+    `Hint: the "${tool}" tool has no "${match.alias}" parameter. The correct parameter ` +
+    `name is "${match.param}" — call the tool again with the same arguments, ` +
+    `moving the "${match.alias}" value into "${match.param}".`
   )
 }
 

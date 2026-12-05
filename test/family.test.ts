@@ -11,6 +11,8 @@ import { executeTeamSpawn } from "../src/tools/team-spawn"
 import { executeTeamMessage } from "../src/tools/team-message"
 import { executeTeamBroadcast } from "../src/tools/team-broadcast"
 import { executeTeamShutdown } from "../src/tools/team-shutdown"
+import { shouldNudgeIdleMember } from "../src/hooks"
+import { buildTeammateSystemPrompt, buildTeamCompactionContext } from "../src/system-prompt"
 
 describe("Nuclear-family scoping (src/family.ts)", () => {
   let db: Database
@@ -123,5 +125,50 @@ describe("Nuclear-family scoping (src/family.ts)", () => {
     ).rejects.toThrow("Only the team lead")
     const shutRes = await executeTeamShutdown(deps, { member: "api-helper", force: true }, "sess-api")
     expect(shutRes).toContain("api-helper")
+  })
+
+  test("helper prompt, compaction, and shouldNudgeIdleMember target parent instead of lead", async () => {
+    const deps = setupDeps()
+    insertTeam(deps.db, "t1", "swarm", "lead-sess")
+    insertMember(deps.db, "t1", "api", "sess-api")
+    insertMember(deps.db, "t1", "qa", "sess-qa")
+    deps.registry.register("t1", "api", "sess-api")
+    deps.registry.register("t1", "qa", "sess-qa")
+
+    await executeTeamSpawn(
+      deps,
+      { name: "api-helper", agent: "build", prompt: "Check auth", helper: true },
+      "sess-api",
+    )
+
+    const spawnPrompt = (
+      deps.client.calls.find((c) => c.method === "session.promptAsync")?.args[0] as {
+        parts: Array<{ text: string }>
+      }
+    ).parts[0]!.text
+    expect(spawnPrompt).toContain('to "api"')
+    expect(spawnPrompt).not.toContain('to the lead')
+    expect(spawnPrompt).not.toContain("qa")
+
+    const helperRow = deps.db
+      .query("SELECT session_id FROM team_member WHERE team_id = 't1' AND name = 'api-helper'")
+      .get() as { session_id: string }
+
+    // Helper system prompt & compaction must target "api", not "lead", and exclude global board
+    deps.db.run(
+      "INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created, seq, visibility) VALUES ('m-global', 't1', 'qa', 'lead', 'Global secret', 0, 1000, 1, 'public')",
+    )
+    const sysPrompt = buildTeammateSystemPrompt(deps.db, "t1", "api-helper", deps.config)
+    expect(sysPrompt).toContain('to "api"')
+    expect(sysPrompt).not.toContain("Global secret")
+
+    const compact = buildTeamCompactionContext(deps.db, "t1", "member", "api-helper")
+    expect(compact).toContain("to api via team_message")
+
+    // Helper goes idle AFTER messaging parent "api" -> shouldNudgeIdleMember must be false
+    deps.db.run("UPDATE team_member SET status = 'ready' WHERE team_id = 't1' AND name = 'api-helper'")
+    expect(shouldNudgeIdleMember(deps.db, "t1", "api-helper")).toBe(true)
+    await executeTeamMessage(deps, { to: "api", text: "Done checking auth" }, helperRow.session_id)
+    expect(shouldNudgeIdleMember(deps.db, "t1", "api-helper")).toBe(false)
   })
 })

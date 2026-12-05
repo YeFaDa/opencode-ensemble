@@ -218,16 +218,18 @@ export function checkToolIsolation(
 }
 
 /**
- * Check if a member went idle without ever sending a message to the lead.
- * Returns true if the member is idle/ready and has no outbound messages.
+ * Check if a member went idle without ever sending a message to its report target
+ * ("lead" for top-level teammates, or parent_member for scoped helpers).
+ * Returns true if the member is idle/ready and has no outbound messages to that target.
  */
 export function shouldNudgeIdleMember(db: Database, teamId: string, memberName: string): boolean {
-  const member = db.query("SELECT status FROM team_member WHERE team_id = ? AND name = ?")
-    .get(teamId, memberName) as { status: string } | null
+  const member = db.query("SELECT status, parent_member FROM team_member WHERE team_id = ? AND name = ?")
+    .get(teamId, memberName) as { status: string; parent_member: string | null } | null
   if (!member || member.status !== "ready") return false
 
-  const msg = db.query("SELECT id FROM team_message WHERE team_id = ? AND from_name = ? AND (to_name = 'lead' OR to_name IS NULL) LIMIT 1")
-    .get(teamId, memberName) as { id: string } | null
+  const reportTarget = member.parent_member ?? "lead"
+  const msg = db.query("SELECT id FROM team_message WHERE team_id = ? AND from_name = ? AND (to_name = ? OR to_name IS NULL) LIMIT 1")
+    .get(teamId, memberName, reportTarget) as { id: string } | null
   return !msg
 }
 

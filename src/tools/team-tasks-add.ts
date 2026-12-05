@@ -97,5 +97,6 @@ export async function executeTeamTasksAdd(
     ids.push(id)
   }
 
+  deps.onStateChange?.(teamInfo.teamId, "tasks_add")
   return `Added ${ids.length} task${ids.length !== 1 ? "s" : ""}: ${ids.join(", ")}`
 }

@@ -45,6 +45,7 @@ export async function executeTeamClaim(
 
   const claimerName = teamInfo.role === "lead" ? "lead" : (teamInfo.memberName ?? "unknown")
   const content = claimTask(deps.db, teamInfo.teamId, args.task_id, claimerName)
+  deps.onStateChange?.(teamInfo.teamId, "task_claim")
 
   return `Claimed task: ${content}`
 }
