@@ -396,7 +396,7 @@ describe("integration: race conditions and edge cases", () => {
     expect(elapsed).toBeLessThan(3000)
   })
 
-  test("teammate messaging lead after team cleanup throws — team no longer active", async () => {
+  test("teammate messaging lead after team cleanup discards late report gracefully instead of throwing", async () => {
     await executeTeamCreate(deps, { name: "late-msg-team" }, leadSession)
     await executeTeamSpawn(deps, { name: "straggler", agent: "build", prompt: "task", worktree: false }, leadSession)
     const stragglerSession = (deps.db.query("SELECT session_id FROM team_member WHERE name = 'straggler'").get() as { session_id: string }).session_id
@@ -405,10 +405,12 @@ describe("integration: race conditions and edge cases", () => {
     const noopMerge2: MergeBranchFn = async () => ({ ok: true })
     const noopDelete2: DeleteBranchFn = async () => true
     await executeTeamCleanup(deps, { force: true }, leadSession, undefined, noopMerge2, noopDelete2, false)
+    deps.client.calls.length = 0
 
-    // Teammate tries to message lead after cleanup — team is archived
-    await expect(
-      executeTeamMessage(deps, { to: "lead", text: "late report" }, stragglerSession)
-    ).rejects.toThrow("not in a team")
+    // Teammate tries to message lead after cleanup — team is archived, so discard gracefully
+    const res = await executeTeamMessage(deps, { to: "lead", text: "late report" }, stragglerSession)
+    expect(res).toContain("already been archived")
+    expect(res).toContain("discarded")
+    expect(deps.client.calls.filter(c => c.method === "session.promptAsync")).toHaveLength(0)
   })
 })

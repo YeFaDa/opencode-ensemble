@@ -11,10 +11,14 @@ import { Plugin } from "@opencode/plugin/tui"
 import { spawn } from "node:child_process"
 import { EnsembleRpc } from "./rpc"
 import {
+  BOARD_WINDOW_SIZE,
+  clampBoardScrollOffset,
   formatBoardLine,
+  formatBoardTime,
   getLayoutWidth,
   isPrimaryLinkActivation,
   orderMembersHierarchy,
+  sliceBoardWindow,
   type LayoutMeasureNode,
   type SidebarBoardEntry,
   type SidebarMember,
@@ -25,6 +29,7 @@ const DEFAULT_DASHBOARD_URL = "http://localhost:4747/"
 /** Team context shape from the server bridge. */
 interface TeamContextData {
   team: string | null
+  teamStatus?: "active" | "archived"
   leadSessionID?: string
   dashboardUrl?: string | null
   playbookVersion?: number | null
@@ -135,6 +140,7 @@ function sameSnapshot(
   const nextBoard = next.board ?? []
   return (
     previous.team === next.team &&
+    previous.teamStatus === next.teamStatus &&
     previous.leadSessionID === next.leadSessionID &&
     previous.dashboardUrl === next.dashboardUrl &&
     previous.playbookVersion === next.playbookVersion &&
@@ -155,7 +161,8 @@ function sameSnapshot(
     prevBoard.every(
       (entry, index) =>
         entry.seq === nextBoard[index]?.seq &&
-        entry.preview === nextBoard[index]?.preview,
+        entry.preview === nextBoard[index]?.preview &&
+        entry.content === nextBoard[index]?.content,
     )
   )
 }
@@ -166,21 +173,56 @@ function TeamSidebar(props: {
   activeSessionID: string
   barWidth: number
   sidebarWidth: number | undefined
+  boardOffset: number
+  boardPinnedToBottom: boolean
+  onScrollBoard: (delta: number) => void
+  onOpenBoardPanel: () => void
   onBarWidthMeasured: (width: number, sidebarWidth: number) => void
   onSelectSession: (sessionID: string) => void
+  onSelectAgentDialog?: (contextData: TeamContextData) => void
+  keymap?: {
+    layer?: (input: () => {
+      mode?: string
+      enabled?: boolean | (() => boolean)
+      commands?: ReadonlyArray<{
+        id?: string
+        title?: string
+        description?: string
+        group?: string
+        palette?: true
+        slash?: { name: string }
+        run: () => void
+      }>
+    }) => void
+  }
   theme: SidebarTheme
   renderer: CliRenderer
 }) {
   let sidebarBox: LayoutMeasureNode | undefined
   let teamLink: TextNodeRenderable | undefined
   let leadBackText: TextRenderable | undefined
+  let scrollUpText: TextRenderable | undefined
+  let scrollDownText: TextRenderable | undefined
+  let fullBoardText: TextRenderable | undefined
   const context = () => props.snapshot?.context
   const team = () => context()?.team
+  const teamLabel = () => {
+    const name = team()
+    if (!name) return undefined
+    return context()?.teamStatus === "archived" ? `${name} (archived)` : name
+  }
   const dashboardUrl = () => {
     const raw = context()?.dashboardUrl
     return raw === undefined ? DEFAULT_DASHBOARD_URL : raw
   }
-  const boardEntries = () => (context()?.board ?? []).slice(-5)
+  const allBoardEntries = () => context()?.board ?? []
+  const boardWindow = () =>
+    sliceBoardWindow(
+      allBoardEntries(),
+      BOARD_WINDOW_SIZE,
+      props.boardOffset,
+      props.boardPinnedToBottom,
+    )
   const orderedMembers = () => orderMembersHierarchy(context()?.members ?? [])
   const showBackToLead = () => {
     const leadId = context()?.leadSessionID
@@ -222,6 +264,39 @@ function TeamSidebar(props: {
     props.renderer.on("frame", measureBar)
     props.renderer.on("resize", measureBar)
     measureBar()
+    if (typeof props.keymap?.layer === "function") {
+      props.keymap.layer(() => {
+        const ctxData = context()
+        return {
+          mode: "base",
+          enabled: Boolean(ctxData?.team),
+          commands: [
+            {
+              id: "ensemble.switch-agent",
+              title: "Ensemble: Switch to agent",
+              description: "Jump to any teammate or lead session (active, idle, shutdown, or archived)",
+              group: "Ensemble",
+              palette: true,
+              slash: { name: "team-agent" },
+              run: () => {
+                if (ctxData) props.onSelectAgentDialog?.(ctxData)
+              },
+            },
+            {
+              id: "ensemble.open-board",
+              title: "Ensemble: Open Swarm Board",
+              description: "Open the full scrollable Swarm Board panel",
+              group: "Ensemble",
+              palette: true,
+              slash: { name: "team-board" },
+              run: () => {
+                props.onOpenBoardPanel()
+              },
+            },
+          ],
+        }
+      })
+    }
     onCleanup(() => {
       props.renderer.off("frame", measureBar)
       props.renderer.off("resize", measureBar)
@@ -246,6 +321,7 @@ function TeamSidebar(props: {
         <text attributes={TextAttributes.BOLD}>Ensemble</text>
         <text
           fg={props.theme.text.muted}
+          selectable={false}
           onMouseUp={(event: { button: number; isDragging?: boolean }) => {
             const url = dashboardUrl()
             if (team() && url && isPrimaryLinkActivation(event)) {
@@ -258,17 +334,17 @@ function TeamSidebar(props: {
         >
           {props.snapshot?.unavailable
             ? "unavailable"
-            : team()
+            : teamLabel()
               ? dashboardUrl()
                 ? (
                     <a
                       ref={(node) => (teamLink = node)}
                       href={dashboardUrl()!}
                     >
-                      {team()}
+                      {teamLabel()}
                     </a>
                   )
-                : team()
+                : teamLabel()
               : "no active team"}
         </text>
       </box>
@@ -276,9 +352,14 @@ function TeamSidebar(props: {
         <text
           ref={(node) => (leadBackText = node as unknown as TextRenderable)}
           fg={props.theme.text.feedback.info.base}
-          onMouseUp={(event: { button: number; isDragging?: boolean }) => {
+          selectable={false}
+          onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+            if (event.button === 0) event.stopPropagation?.()
+          }}
+          onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
             const leadId = context()?.leadSessionID
             if (leadId && isPrimaryLinkActivation(event)) {
+              event.stopPropagation?.()
               props.onSelectSession(leadId)
             }
           }}
@@ -294,7 +375,8 @@ function TeamSidebar(props: {
       ) : null}
       {orderedMembers().map(({ member, depth }) => {
         let nameText: TextRenderable | undefined
-        const prefix = depth === 1 ? "└ " : " "
+        const isViewing = Boolean(member.sessionID && member.sessionID === props.activeSessionID)
+        const prefix = depth === 1 ? (isViewing ? "└▸" : "└ ") : (isViewing ? "▸" : " ")
         const label = statusLabel(member)
         const badgeColor =
           member.planApproval === "pending" || member.isRetrying || (member.status === "busy" && member.nudged)
@@ -306,8 +388,12 @@ function TeamSidebar(props: {
             justifyContent="space-between"
             width="100%"
             alignItems="center"
-            onMouseUp={(event: { button: number; isDragging?: boolean }) => {
+            onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+              if (member.sessionID && event.button === 0) event.stopPropagation?.()
+            }}
+            onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
               if (member.sessionID && isPrimaryLinkActivation(event)) {
+                event.stopPropagation?.()
                 props.onSelectSession(member.sessionID)
               }
             }}
@@ -319,15 +405,22 @@ function TeamSidebar(props: {
             }}
           >
             <box flexDirection="row" alignItems="center">
-              <text fg={statusColor(member, props.theme)}>●</text>
+              <text fg={statusColor(member, props.theme)} selectable={false}>●</text>
               <text
                 ref={(node) => (nameText = node as unknown as TextRenderable)}
-                fg={member.status === "ready" ? props.theme.text.muted : props.theme.text.base}
+                selectable={false}
+                fg={
+                  isViewing
+                    ? props.theme.text.feedback.info.base
+                    : member.status === "ready" || member.status === "shutdown"
+                      ? props.theme.text.muted
+                      : props.theme.text.base
+                }
               >
                 {prefix}{member.name}
               </text>
             </box>
-            <text fg={badgeColor}>
+            <text fg={badgeColor} selectable={false}>
               {label}
             </text>
           </box>
@@ -356,12 +449,108 @@ function TeamSidebar(props: {
           playbook v{context()?.playbookVersion}
         </text>
       ) : null}
-      {boardEntries().length > 0 ? (
-        <box flexDirection="column" width="100%">
-          <text fg={props.theme.text.muted} attributes={TextAttributes.BOLD}>
-            Board
-          </text>
-          {boardEntries().map((entry) => (
+      {allBoardEntries().length > 0 ? (
+        <box
+          flexDirection="column"
+          width="100%"
+          onMouseScroll={(event: { scroll?: { direction?: string; delta?: number } }) => {
+            const dir = event.scroll?.direction
+            const delta = Math.max(1, event.scroll?.delta ?? 1)
+            if (dir === "up") props.onScrollBoard(-delta)
+            else if (dir === "down") props.onScrollBoard(delta)
+          }}
+        >
+          <box flexDirection="row" justifyContent="space-between" width="100%" alignItems="center">
+            <text fg={props.theme.text.muted} attributes={TextAttributes.BOLD}>
+              {allBoardEntries().length > BOARD_WINDOW_SIZE
+                ? `Board (${boardWindow().startIndex + 1}-${boardWindow().endIndex}/${allBoardEntries().length})`
+                : `Board (${allBoardEntries().length})`}
+            </text>
+            <box flexDirection="row" alignItems="center">
+              <box
+                onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+                  if (event.button === 0) event.stopPropagation?.()
+                }}
+                onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
+                  if (isPrimaryLinkActivation(event)) {
+                    event.stopPropagation?.()
+                    props.onOpenBoardPanel()
+                  }
+                }}
+                onMouseOver={() => {
+                  if (fullBoardText) fullBoardText.attributes = TextAttributes.UNDERLINE
+                }}
+                onMouseOut={() => {
+                  if (fullBoardText) fullBoardText.attributes = TextAttributes.NONE
+                }}
+              >
+                <text
+                  ref={(node) => (fullBoardText = node as unknown as TextRenderable)}
+                  selectable={false}
+                  fg={props.theme.text.feedback.info.base}
+                >
+                  [full]
+                </text>
+              </box>
+              {allBoardEntries().length > BOARD_WINDOW_SIZE ? (
+                <box flexDirection="row" alignItems="center">
+                  <text fg={props.theme.text.muted} selectable={false}> </text>
+                  <box
+                    onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+                      if (event.button === 0) event.stopPropagation?.()
+                    }}
+                    onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
+                      if (boardWindow().canScrollUp && isPrimaryLinkActivation(event)) {
+                        event.stopPropagation?.()
+                        props.onScrollBoard(-1)
+                      }
+                    }}
+                    onMouseOver={() => {
+                      if (scrollUpText && boardWindow().canScrollUp) scrollUpText.attributes = TextAttributes.UNDERLINE
+                    }}
+                    onMouseOut={() => {
+                      if (scrollUpText) scrollUpText.attributes = TextAttributes.NONE
+                    }}
+                  >
+                    <text
+                      ref={(node) => (scrollUpText = node as unknown as TextRenderable)}
+                      selectable={false}
+                      fg={boardWindow().canScrollUp ? props.theme.text.base : props.theme.text.muted}
+                    >
+                      ▲
+                    </text>
+                  </box>
+                  <text fg={props.theme.text.muted} selectable={false}> </text>
+                  <box
+                    onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+                      if (event.button === 0) event.stopPropagation?.()
+                    }}
+                    onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
+                      if (boardWindow().canScrollDown && isPrimaryLinkActivation(event)) {
+                        event.stopPropagation?.()
+                        props.onScrollBoard(1)
+                      }
+                    }}
+                    onMouseOver={() => {
+                      if (scrollDownText && boardWindow().canScrollDown) scrollDownText.attributes = TextAttributes.UNDERLINE
+                    }}
+                    onMouseOut={() => {
+                      if (scrollDownText) scrollDownText.attributes = TextAttributes.NONE
+                    }}
+                  >
+                    <text
+                      ref={(node) => (scrollDownText = node as unknown as TextRenderable)}
+                      selectable={false}
+                      fg={boardWindow().canScrollDown ? props.theme.text.base : props.theme.text.muted}
+                    >
+                      ▼
+                    </text>
+                  </box>
+                </box>
+              ) : null}
+            </box>
+          </box>
+          {boardWindow().items.map((entry) => (
             <text fg={props.theme.text.muted} width="100%" wrapMode="none">
               {formatBoardLine(entry, props.sidebarWidth)}
             </text>
@@ -373,6 +562,81 @@ function TeamSidebar(props: {
           Team status unavailable
         </text>
       ) : null}
+    </box>
+  )
+}
+
+/** Full-width scrollable Swarm Board panel rendered inside `session.panel`. */
+function SwarmBoardPanel(props: {
+  snapshot: SidebarSnapshot | undefined
+  onClose: () => void
+  onToggleFullscreen: () => void
+  theme: SidebarTheme
+}) {
+  const ctxData = () => props.snapshot?.context
+  const entries = () => ctxData()?.board ?? []
+  const teamLabel = () => {
+    const name = ctxData()?.team
+    if (!name) return "No active team"
+    return ctxData()?.teamStatus === "archived" ? `${name} (archived)` : name
+  }
+
+  return (
+    <box flexDirection="column" width="100%" flexGrow={1} paddingLeft={1} paddingRight={1}>
+      <box flexDirection="row" justifyContent="space-between" width="100%" alignItems="center">
+        <text fg={props.theme.text.base} attributes={TextAttributes.BOLD}>
+          Swarm Board — {teamLabel()} ({entries().length})
+        </text>
+        <box flexDirection="row" alignItems="center">
+          <box
+            onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+              if (event.button === 0) event.stopPropagation?.()
+            }}
+            onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
+              if (isPrimaryLinkActivation(event)) {
+                event.stopPropagation?.()
+                props.onToggleFullscreen()
+              }
+            }}
+          >
+            <text selectable={false} fg={props.theme.text.feedback.info.base}>
+              [fullscreen]
+            </text>
+          </box>
+          <text selectable={false} fg={props.theme.text.muted}> </text>
+          <box
+            onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
+              if (event.button === 0) event.stopPropagation?.()
+            }}
+            onMouseUp={(event: { button: number; isDragging?: boolean; stopPropagation?: () => void }) => {
+              if (isPrimaryLinkActivation(event)) {
+                event.stopPropagation?.()
+                props.onClose()
+              }
+            }}
+          >
+            <text selectable={false} fg={props.theme.text.muted}>
+              [close]
+            </text>
+          </box>
+        </box>
+      </box>
+      <scrollbox scrollY stickyScroll stickyStart="bottom" flexGrow={1} width="100%">
+        {entries().length === 0 ? (
+          <text fg={props.theme.text.muted}>No Swarm Board messages yet.</text>
+        ) : (
+          entries().map((entry) => (
+            <box flexDirection="column" width="100%" marginBottom={1}>
+              <text fg={props.theme.text.feedback.info.base} width="100%">
+                #{entry.seq}  {entry.from} → {entry.to ?? "all"}  ({formatBoardTime(entry.time)})
+              </text>
+              <text fg={props.theme.text.base} width="100%" wrapMode="word">
+                {(entry.content ?? entry.preview).trim()}
+              </text>
+            </box>
+          ))
+        )}
+      </scrollbox>
     </box>
   )
 }
@@ -393,20 +657,91 @@ export default Plugin.define({
     const snapshots = new Map<string, SidebarSnapshot>()
     const barWidths = new Map<string, number>()
     const sidebarWidths = new Map<string, number>()
+    const boardScroll = new Map<string, { offset: number; pinnedToBottom: boolean }>()
     const inFlight = new Set<string>()
     const queuedRefresh = new Set<string>()
     let activeSessionID: string | undefined
     let disposed = false
     let offSidebar: (() => void) | undefined
+    let offPanel: (() => void) | undefined
 
     const navigateToSession = (sessionID: string): void => {
-      if (context.ui.tabs.enabled()) {
-        void context.ui.tabs.focus(sessionID)
-      } else {
+      try {
+        const dataApi = context.data as unknown as {
+          session?: { sync?: (id: string) => Promise<void> }
+        }
+        void dataApi.session?.sync?.(sessionID)?.catch?.(() => undefined)
         void context.ui.router.navigate({
           type: "session",
           sessionID,
         })
+      } catch (err) {
+        const toastApi = (context.ui as unknown as {
+          toast?: { show?: (opts: { title?: string; message: string; variant?: "info" | "success" | "warning" | "error" }) => void }
+        }).toast
+        toastApi?.show?.({
+          title: "Ensemble",
+          message: `Unable to open session: ${err instanceof Error ? err.message : String(err)}`,
+          variant: "error",
+        })
+      }
+    }
+
+    const openBoardPanel = (): void => {
+      const panelApi = (context.ui as unknown as {
+        panel?: { open?: (name: string) => boolean }
+      }).panel
+      panelApi?.open?.("board")
+    }
+
+    const openAgentPicker = async (data: TeamContextData): Promise<void> => {
+      const dialogApi = (context.ui as unknown as {
+        dialog?: {
+          select?: <T>(opts: {
+            title: string
+            placeholder?: string
+            options: ReadonlyArray<{ title: string; value: T; description?: string }>
+          }) => Promise<T | undefined>
+        }
+      }).dialog
+      if (!dialogApi?.select) return
+      const options: Array<{ title: string; value: string; description?: string }> = []
+      if (data.leadSessionID) {
+        options.push({ title: "lead", value: data.leadSessionID, description: "Team lead session" })
+      }
+      for (const m of data.members) {
+        if (!m.sessionID) continue
+        options.push({
+          title: m.name,
+          value: m.sessionID,
+          description: `${statusLabel(m)}${m.parentMember ? ` (helper of ${m.parentMember})` : ""}`,
+        })
+      }
+      if (options.length === 0) return
+      const chosen = await dialogApi.select({
+        title: `Switch to agent (${data.team ?? "team"})`,
+        placeholder: "Filter agents...",
+        options,
+      })
+      if (chosen) navigateToSession(chosen)
+    }
+
+    const scrollBoard = (sessionID: string, delta: number): void => {
+      const total = snapshots.get(sessionID)?.context?.board?.length ?? 0
+      if (total <= BOARD_WINDOW_SIZE) return
+      const current = boardScroll.get(sessionID) ?? { offset: 0, pinnedToBottom: true }
+      const win = sliceBoardWindow(
+        snapshots.get(sessionID)?.context?.board ?? [],
+        BOARD_WINDOW_SIZE,
+        current.offset,
+        current.pinnedToBottom,
+      )
+      const nextOffset = clampBoardScrollOffset(total, BOARD_WINDOW_SIZE, win.offset + delta)
+      const pinnedToBottom = nextOffset >= win.maxOffset
+      if (nextOffset === win.offset && pinnedToBottom === current.pinnedToBottom) return
+      boardScroll.set(sessionID, { offset: nextOffset, pinnedToBottom })
+      if (activeSessionID === sessionID && !disposed) {
+        registerSidebar()
       }
     }
 
@@ -455,12 +790,17 @@ export default Plugin.define({
           ) {
             void refreshSession(sessionID)
           }
+          const scrollState = boardScroll.get(sessionID) ?? { offset: 0, pinnedToBottom: true }
           return (
             <TeamSidebar
               snapshot={snapshots.get(sessionID)}
               activeSessionID={sessionID}
               barWidth={barWidths.get(sessionID) ?? 1}
               sidebarWidth={sidebarWidths.get(sessionID)}
+              boardOffset={scrollState.offset}
+              boardPinnedToBottom={scrollState.pinnedToBottom}
+              onScrollBoard={(delta) => scrollBoard(sessionID, delta)}
+              onOpenBoardPanel={openBoardPanel}
               onBarWidthMeasured={(width, measuredSidebarWidth) => {
                 const prevBar = barWidths.get(sessionID) ?? 1
                 const prevSidebar = sidebarWidths.get(sessionID)
@@ -472,8 +812,39 @@ export default Plugin.define({
                 }
               }}
               onSelectSession={navigateToSession}
+              onSelectAgentDialog={(data) => {
+                void openAgentPicker(data)
+              }}
+              keymap={context.keymap}
               theme={context.theme as unknown as SidebarTheme}
               renderer={context.renderer as unknown as CliRenderer}
+            />
+          )
+        },
+      })
+    }
+
+    function registerBoardPanel() {
+      offPanel?.()
+      offPanel = context.ui.slot({
+        append: "session.panel",
+        render: (panel: {
+          name?: string
+          sessionID?: string
+          close?: () => void
+          toggleFullscreen?: () => void
+        }) => {
+          if (panel.name !== "board") return null
+          const sessionID = panel.sessionID ?? ""
+          if (sessionID && !snapshots.has(sessionID) && !inFlight.has(sessionID)) {
+            void refreshSession(sessionID)
+          }
+          return (
+            <SwarmBoardPanel
+              snapshot={snapshots.get(sessionID)}
+              onClose={() => panel.close?.()}
+              onToggleFullscreen={() => panel.toggleFullscreen?.()}
+              theme={context.theme as unknown as SidebarTheme}
             />
           )
         },
@@ -497,6 +868,7 @@ export default Plugin.define({
     const offState = rpc.events.on("state", refreshActiveSession)
     const timer = setInterval(refreshActiveSession, 10_000)
     registerSidebar()
+    registerBoardPanel()
 
     return () => {
       disposed = true
@@ -506,6 +878,7 @@ export default Plugin.define({
       offBoard()
       offState()
       offSidebar?.()
+      offPanel?.()
     }
   },
 })

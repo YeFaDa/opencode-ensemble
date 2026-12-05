@@ -42,9 +42,9 @@ Spawn teammates only for independent, verifiable work. A good Ensemble team has 
 6. Use `plan_approval: true` for risky implementation work.
 7. Wait for teammate messages instead of polling status repeatedly.
 8. Read full results with `team_results` when messages are truncated or consequential.
-9. Shut down completed teammates with `team_shutdown`.
-10. Merge branches with `team_merge`; inspect the diff before trusting it.
-11. Run project verification before `team_cleanup` and before claiming done.
+9. Merge completed slices incrementally with `team_merge` while the teammate is `ready` (checkpoint merge keeps their session, context, and worktree alive for follow-up rounds via `team_message`); inspect the diff before trusting it.
+10. Retire teammates permanently with `team_shutdown` only when they are no longer needed.
+11. Run project verification before `team_cleanup` (end-of-mission archive + Playbook distillation) and before claiming done.
 
 ## Role Defaults
 
@@ -65,6 +65,8 @@ Start with two or three teammates. Add more only when the work has more independ
 - **Mid-turn steering (`immediate: true`)**: Pass `immediate: true` on `team_message` or `team_broadcast` to steer a busy recipient immediately mid-turn (or re-engage a completed peer within the peer-exchange budget).
 - **Pointer-based reading (`team_results`)**: When a Swarm Board digest truncates a long message, fetch it cleanly via `team_results({ seq })` or `team_results({ since_seq })` without draining unrelated inbox items.
 - **Nuclear-family helpers (`helper: true`)**: Top-level writable workers can spawn and shut down scoped helpers (`team_spawn({ ..., helper: true })`) whose messages stay private to their parent worker and sibling helpers.
+- **Persistent Swarm Members & Checkpoint Merge**: Teammates sleep at zero cost (`ready`) after reporting completion; `team_merge` supports incremental checkpoint merges on `ready` members without shutting them down, substantive lead `team_message` follow-ups wake them directly for Round 2+, and `sync_worktree: true` on `team_message` refreshes a `ready` teammate's clean worktree to lead's latest committed `HEAD`. Reserve `team_shutdown` for permanent retirement and `team_cleanup` for end-of-mission teardown.
+- **Name & Directory Rules**: `team_create` `name` and optional `project_name` must be lowercase alphanumeric with hyphens only (1-64 chars, e.g. `team-smoke`). Non-git directories require `worktree: false` on `team_spawn` (or `git init` first).
 - **Continual Playbook**: `team_cleanup` automatically distills trajectory lessons into versioned project playbook snapshots injected into future teams in the same project.
 
 ## Load References As Needed

@@ -240,6 +240,9 @@ export const MIGRATIONS: string[] = [
      time_created INTEGER NOT NULL
    );
    CREATE INDEX IF NOT EXISTS project_playbook_project_idx ON project_playbook(project_id, version DESC);`,
+  // Migration 16: Persistent Swarm Member checkpoint merge & round-2 wake tracking.
+  `ALTER TABLE team_member ADD COLUMN last_merged_commit TEXT;
+   ALTER TABLE team_member ADD COLUMN last_wake_msg_rowid INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 /**

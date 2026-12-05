@@ -128,3 +128,37 @@ export function hasReportedCompletion(db: Database, teamId: string, memberName: 
   ).get(teamId, memberName) as { reported_to_lead: number } | null
   return row?.reported_to_lead === 1
 }
+
+const COURTESY_EN_THANKS = /^(?:thanks|thank you|thx|ty|cheers)(?:\s+(?:so much|a lot|again|everyone|all|for\s+[\w\s'-]{1,28}|[\w-]{1,24}))?$/
+const COURTESY_EN_ACKS = /^(?:got it|noted|acknowledged|ok|okay|k|sounds good|looks good|lgtm|great|great job|great work|nice work|good job|well done|awesome|perfect|cool|appreciate it|all good|understood|roger|copy that|will do|standing by|anything else|no more questions|you'?re welcome|np|no problem)(?:\s+(?:thanks|thank you|everyone|all|[\w-]{1,20}))?$/
+const COURTESY_ZH = /^(?:谢谢|多谢|感谢|收到|好的|好|明白|知道了|了解|辛苦了|不错|可以|没问题|太好了|还有别的吗|还有什么吗|还有其他吗)(?:[\s,，]*(?:你|大家|啦|了|哈|谢谢|感谢|辛苦了))?$/
+
+/**
+ * Return true if `text` is a short pure courtesy/acknowledgment reply that should
+ * not wake a completed teammate unless `force: true` is passed.
+ */
+export function isCourtesyReply(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length > 80) return false
+  if (/[\r\n`]/.test(trimmed)) return false
+  if (/(?:\/|\.(?:ts|tsx|js|jsx|py|rs|go|md|json)\b)/i.test(trimmed)) return false
+  const normalized = trimmed.toLowerCase().replace(/[!?.。！？,~]+$/g, "").trim()
+  if (!normalized) return false
+  return COURTESY_EN_THANKS.test(normalized) || COURTESY_EN_ACKS.test(normalized) || COURTESY_ZH.test(normalized)
+}
+
+/**
+ * Reset a teammate's completion flag and advance `last_wake_msg_rowid` to the
+ * current max `team_message.rowid` for the team so the next round's report is
+ * tracked cleanly without re-tripping on previous rounds' messages.
+ */
+export function resetCompletionForWake(db: Database, teamId: string, memberName: string): void {
+  db.run(
+    `UPDATE team_member
+     SET reported_to_lead = 0,
+         last_wake_msg_rowid = COALESCE((SELECT MAX(rowid) FROM team_message WHERE team_id = ?), 0),
+         time_updated = ?
+     WHERE team_id = ? AND name = ?`,
+    [teamId, Date.now(), teamId, memberName],
+  )
+}

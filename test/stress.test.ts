@@ -844,9 +844,9 @@ describe("stress: completion loop prevention (issue #3)", () => {
     handleSessionStatusEvent(deps.db, deps.registry, daveSess, "idle")
     expect(hasReportedCompletion(deps.db, teamId, "dave")).toBe(true)
 
-    // Lead's reply is blocked (dave completed)
+    // Lead's courtesy reply is blocked (dave completed)
     deps.client.calls.length = 0
-    const blocked = await executeTeamMessage(deps, { to: "dave", text: "blocked reply" }, lead)
+    const blocked = await executeTeamMessage(deps, { to: "dave", text: "thanks dave!" }, lead)
     expect(blocked).toContain("completed")
 
     // Dave gets re-activated (goes busy again) — flag resets

@@ -1,12 +1,25 @@
 import { describe, test, expect, beforeEach } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { setupDeps, insertTeam, insertMember } from "./helpers"
 import { executeTeamShutdown } from "../src/tools/team-shutdown"
 import { executeTeamMerge } from "../src/tools/team-merge"
 import { executeTeamCleanup } from "../src/tools/team-cleanup"
 import { executeTeamSpawn } from "../src/tools/team-spawn"
 import { executeTeamCreate } from "../src/tools/team-create"
-import { getTeamResourceParts, preservedBranchName } from "../src/tools/merge-helper"
+import { executeTeamMessage } from "../src/tools/team-message"
+import {
+  getTeamResourceParts,
+  preservedBranchName,
+  mergeBranch,
+  deleteBranch,
+  getOverlappingFiles,
+  resolveBranchHead,
+} from "../src/tools/merge-helper"
 import type { MergeBranchFn, DeleteBranchFn, PreserveBranchFn, OverlapCheckFn } from "../src/tools/merge-helper"
+import { countBranchCommits, checkWorktreeDirty } from "../src/tools/shared"
+import { runCommand } from "../src/process"
 import { spawnFailures } from "../src/tools/team-spawn"
 
 type Deps = ReturnType<typeof setupDeps>
@@ -586,5 +599,471 @@ describe("full merge lifecycle", () => {
     const team = deps.db.query("SELECT status FROM team WHERE name = 'lifecycle'")
       .get() as { status: string }
     expect(team.status).toBe("archived")
+  })
+})
+
+// ─── Persistent Swarm Member: Checkpoint Merge ───
+
+describe("checkpoint merge on ready teammate", () => {
+  let deps: Deps
+  const lead = "lead-sess"
+
+  beforeEach(() => {
+    deps = setupDeps()
+    spawnFailures.clear()
+  })
+
+  test("allows checkpoint merge when member is ready without shutting down or deleting branch", async () => {
+    await executeTeamCreate(deps, { name: "ckpt-team" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle' WHERE name = 'alice'")
+
+    let deleted = false
+    const trackDelete: DeleteBranchFn = async () => { deleted = true; return true }
+
+    const result = await executeTeamMerge(
+      deps,
+      { member: "alice" },
+      lead,
+      noopMerge,
+      trackDelete,
+      noopOverlap,
+      async () => 1,
+      async () => false,
+      async () => "sha-round-1",
+    )
+
+    expect(result).toContain("Merged alice's changes")
+    expect(result).toContain("unstaged")
+    expect(result).toContain("checkpoint")
+    expect(result).toContain("ready")
+    expect(deleted).toBe(false)
+
+    const row = deps.db.query("SELECT status, worktree_branch, last_merged_commit FROM team_member WHERE name = 'alice'")
+      .get() as { status: string; worktree_branch: string | null; last_merged_commit: string | null }
+    expect(row.status).toBe("ready")
+    expect(row.worktree_branch).not.toBeNull()
+    expect(row.last_merged_commit).toBe("sha-round-1")
+  })
+
+  test("rejects merge when member is shutdown_requested", async () => {
+    await executeTeamCreate(deps, { name: "req-team" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'shutdown_requested' WHERE name = 'alice'")
+
+    await expect(executeTeamMerge(deps, { member: "alice" }, lead, noopMerge, noopDelete, noopOverlap))
+      .rejects.toThrow("still active")
+  })
+
+  test("re-merging a ready member with no new commits returns nothing new without calling merge or delete", async () => {
+    await executeTeamCreate(deps, { name: "idemp-team" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle', last_merged_commit = 'sha-1' WHERE name = 'alice'")
+
+    let mergeCalled = false
+    let deleteCalled = false
+    const result = await executeTeamMerge(
+      deps,
+      { member: "alice" },
+      lead,
+      async () => { mergeCalled = true; return { ok: true } },
+      async () => { deleteCalled = true; return true },
+      noopOverlap,
+      async () => 0,
+      async () => false,
+      async () => "sha-1",
+    )
+
+    expect(result).toContain("Nothing new to merge")
+    expect(mergeCalled).toBe(false)
+    expect(deleteCalled).toBe(false)
+  })
+
+  test("checkpoint merge on ready member with 0 commits and dirty worktree advises messaging them to commit", async () => {
+    await executeTeamCreate(deps, { name: "dirty-ready" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle' WHERE name = 'alice'")
+
+    const result = await executeTeamMerge(
+      deps,
+      { member: "alice" },
+      lead,
+      noopMerge,
+      noopDelete,
+      noopOverlap,
+      async () => 0,
+      async () => true,
+      async () => "sha-base",
+    )
+
+    expect(result).toContain("Nothing to merge")
+    expect(result).toContain("uncommitted")
+    expect(result).toContain("team_message")
+  })
+
+  test("round 2 checkpoint merge passes sinceCommit = last_merged_commit and updates SHA", async () => {
+    await executeTeamCreate(deps, { name: "r2-ckpt" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle', last_merged_commit = 'sha-1' WHERE name = 'alice'")
+
+    let seenCountSince: string | undefined
+    let seenOverlapSince: string | undefined
+    let seenMergeSince: string | undefined
+
+    const result = await executeTeamMerge(
+      deps,
+      { member: "alice" },
+      lead,
+      async (_b, _cwd, since) => { seenMergeSince = since; return { ok: true } },
+      noopDelete,
+      async (_b, _cwd, since) => { seenOverlapSince = since; return [] },
+      async (_b, _cwd, since) => { seenCountSince = since; return 2 },
+      async () => false,
+      async () => "sha-2",
+    )
+
+    expect(seenCountSince).toBe("sha-1")
+    expect(seenOverlapSince).toBe("sha-1")
+    expect(seenMergeSince).toBe("sha-1")
+    expect(result).toContain("Merged alice's changes")
+
+    const row = deps.db.query("SELECT last_merged_commit FROM team_member WHERE name = 'alice'")
+      .get() as { last_merged_commit: string | null }
+    expect(row.last_merged_commit).toBe("sha-2")
+  })
+
+  test("final team_merge after shutdown cleans up preserved branch without re-merging when already checkpoint-merged", async () => {
+    await executeTeamCreate(deps, { name: "final-after-ckpt" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET last_merged_commit = 'sha-1' WHERE name = 'alice'")
+    await executeTeamShutdown(deps, { member: "alice" }, lead, undefined, noopPreserve)
+
+    let mergeCalled = false
+    let deletedBranch = ""
+    const result = await executeTeamMerge(
+      deps,
+      { member: "alice" },
+      lead,
+      async () => { mergeCalled = true; return { ok: true } },
+      async (branch) => { deletedBranch = branch; return true },
+      noopOverlap,
+      async () => 0,
+      async () => false,
+      async () => "sha-1",
+    )
+
+    expect(mergeCalled).toBe(false)
+    expect(deletedBranch).toBe(preservedFor(deps, "final-after-ckpt", "alice"))
+    expect(result).toContain("already checkpoint-merged")
+    const row = deps.db.query("SELECT worktree_branch FROM team_member WHERE name = 'alice'")
+      .get() as { worktree_branch: string | null }
+    expect(row.worktree_branch).toBeNull()
+  })
+
+  test("cleanup safety-net skips re-merge and deletes preserved branch when already checkpoint-merged", async () => {
+    await executeTeamCreate(deps, { name: "cleanup-ckpt" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET last_merged_commit = 'sha-1' WHERE name = 'alice'")
+    await executeTeamShutdown(deps, { member: "alice" }, lead, undefined, noopPreserve)
+
+    let mergeCalled = false
+    let deletedBranch = ""
+    const result = await executeTeamCleanup(
+      deps,
+      { force: false },
+      lead,
+      undefined,
+      async () => { mergeCalled = true; return { ok: true } },
+      async (branch) => { deletedBranch = branch; return true },
+      true,
+      noopOverlap,
+      undefined,
+      undefined,
+      undefined,
+      async () => "sha-1",
+    )
+
+    expect(mergeCalled).toBe(false)
+    expect(deletedBranch).toBe(preservedFor(deps, "cleanup-ckpt", "alice"))
+    expect(result).toContain("cleaned up")
+    expect(result).not.toContain("Safety-net merged")
+  })
+
+  test("cleanup safety-net passes sinceCommit when member has new commits after checkpoint merge", async () => {
+    await executeTeamCreate(deps, { name: "cleanup-delta" }, lead)
+    await executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "task" }, lead)
+    deps.db.run("UPDATE team_member SET last_merged_commit = 'sha-1' WHERE name = 'alice'")
+    await executeTeamShutdown(deps, { member: "alice" }, lead, undefined, noopPreserve)
+
+    let seenOverlapSince: string | undefined
+    let seenMergeSince: string | undefined
+    const result = await executeTeamCleanup(
+      deps,
+      { force: false },
+      lead,
+      undefined,
+      async (_b, _cwd, since) => { seenMergeSince = since; return { ok: true } },
+      noopDelete,
+      true,
+      async (_b, _cwd, since) => { seenOverlapSince = since; return [] },
+      undefined,
+      undefined,
+      undefined,
+      async () => "sha-2",
+    )
+
+    expect(seenOverlapSince).toBe("sha-1")
+    expect(seenMergeSince).toBe("sha-1")
+    expect(result).toContain("Safety-net merged")
+  })
+
+  test("real git repo: multi-round checkpoint merge across unstaged and committed lead states", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "ensemble-ckpt-git-"))
+    const wtDir = join(repoDir, ".wt-alice")
+    const branch = "ensemble-alice"
+
+    const git = async (args: string[], cwd = repoDir) => {
+      const res = await runCommand(["git", ...args], { cwd })
+      if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`)
+      return res.stdout.trim()
+    }
+
+    try {
+      await git(["init"])
+      await git(["config", "user.email", "test@example.com"])
+      await git(["config", "user.name", "Test User"])
+      writeFileSync(join(repoDir, "README.md"), "base\n")
+      await git(["add", "README.md"])
+      await git(["commit", "-m", "init"])
+
+      await git(["worktree", "add", "-b", branch, wtDir])
+
+      const localDeps = { ...setupDeps(), directory: repoDir }
+      await executeTeamCreate(localDeps, { name: "git-ckpt" }, lead)
+      insertMember(localDeps.db, teamId(localDeps, "git-ckpt"), "alice", "sess-alice", "ready", "idle")
+      localDeps.db.run(
+        "UPDATE team_member SET worktree_dir = ?, worktree_branch = ? WHERE name = 'alice'",
+        [wtDir, branch],
+      )
+
+      // Round 1: alice commits a.ts
+      writeFileSync(join(wtDir, "a.ts"), "export const a = 1\n")
+      await git(["add", "a.ts"], wtDir)
+      await git(["commit", "-m", "round 1: a.ts"], wtDir)
+
+      const r1 = await executeTeamMerge(
+        localDeps, { member: "alice" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(r1).toContain("Merged alice's changes")
+      expect(r1).toContain("[checkpoint]")
+      expect(readFileSync(join(repoDir, "a.ts"), "utf8")).toBe("export const a = 1\n")
+
+      // Idempotent re-merge
+      const r1Again = await executeTeamMerge(
+        localDeps, { member: "alice" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(r1Again).toContain("Nothing new to merge")
+
+      // Round 2 (while a.ts is STILL unstaged in lead's working tree): alice commits b.ts
+      writeFileSync(join(wtDir, "b.ts"), "export const b = 2\n")
+      await git(["add", "b.ts"], wtDir)
+      await git(["commit", "-m", "round 2: b.ts"], wtDir)
+
+      const r2 = await executeTeamMerge(
+        localDeps, { member: "alice" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(r2).toContain("Merged alice's changes")
+      expect(readFileSync(join(repoDir, "a.ts"), "utf8")).toBe("export const a = 1\n")
+      expect(readFileSync(join(repoDir, "b.ts"), "utf8")).toBe("export const b = 2\n")
+
+      // Round 3: Lead commits Round 1+2, then alice modifies a.ts
+      await git(["add", "a.ts", "b.ts"])
+      await git(["commit", "-m", "lead integrates r1+r2"])
+
+      writeFileSync(join(wtDir, "a.ts"), "export const a = 100\n")
+      await git(["add", "a.ts"], wtDir)
+      await git(["commit", "-m", "round 3: update a.ts"], wtDir)
+
+      const r3 = await executeTeamMerge(
+        localDeps, { member: "alice" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(r3).toContain("Merged alice's changes")
+      expect(readFileSync(join(repoDir, "a.ts"), "utf8")).toBe("export const a = 100\n")
+
+      // Final shutdown + merge: branch already merged, cleans up preserved branch cleanly
+      await git(["worktree", "remove", "--force", wtDir])
+      await executeTeamShutdown(localDeps, { member: "alice", force: true }, lead)
+      const finalRes = await executeTeamMerge(
+        localDeps, { member: "alice" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(finalRes).toContain("already checkpoint-merged")
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true })
+    }
+  })
+})
+
+// ─── Worktree Sync with Lead (sync_worktree: true) ───
+
+describe("team_message — sync_worktree with lead HEAD", () => {
+  let deps: Deps
+  const lead = "lead-sess"
+
+  beforeEach(() => {
+    deps = setupDeps()
+    spawnFailures.clear()
+  })
+
+  test("rejects sync_worktree from non-lead or targeting lead", async () => {
+    await executeTeamCreate(deps, { name: "sync-guard" }, lead)
+    await executeTeamSpawn(deps, { name: "qa", agent: "build", prompt: "test" }, lead)
+    const qaSess = (deps.db.query("SELECT session_id FROM team_member WHERE name = 'qa'").get() as { session_id: string }).session_id
+
+    await expect(
+      executeTeamMessage(deps, { to: "lead", text: "hi", sync_worktree: true }, qaSess),
+    ).rejects.toThrow("Only the lead")
+
+    await expect(
+      executeTeamMessage(deps, { to: "lead", text: "hi", sync_worktree: true }, lead),
+    ).rejects.toThrow("teammate recipient")
+  })
+
+  test("rejects sync_worktree when teammate is busy or has unmerged commits", async () => {
+    await executeTeamCreate(deps, { name: "sync-state" }, lead)
+    await executeTeamSpawn(deps, { name: "qa", agent: "build", prompt: "test" }, lead)
+
+    // Still busy
+    await expect(
+      executeTeamMessage(deps, { to: "qa", text: "verify", sync_worktree: true }, lead),
+    ).rejects.toThrow("busy")
+
+    // Ready, but has unmerged commits
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle' WHERE name = 'qa'")
+    await expect(
+      executeTeamMessage(
+        deps,
+        { to: "qa", text: "verify", sync_worktree: true },
+        lead,
+        undefined,
+        async () => 2,
+      ),
+    ).rejects.toThrow("unmerged commit")
+  })
+
+  test("rejects sync_worktree when teammate worktree is dirty", async () => {
+    await executeTeamCreate(deps, { name: "sync-dirty" }, lead)
+    await executeTeamSpawn(deps, { name: "qa", agent: "build", prompt: "test" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle' WHERE name = 'qa'")
+
+    await expect(
+      executeTeamMessage(
+        deps,
+        { to: "qa", text: "verify", sync_worktree: true },
+        lead,
+        async () => ({ ok: false, status: "dirty_worktree", error: "dirty" }),
+        async () => 0,
+      ),
+    ).rejects.toThrow("uncommitted changes")
+  })
+
+  test("warns when lead has uncommitted local changes not in HEAD", async () => {
+    await executeTeamCreate(deps, { name: "sync-lead-dirty" }, lead)
+    await executeTeamSpawn(deps, { name: "qa", agent: "build", prompt: "test" }, lead)
+    deps.db.run("UPDATE team_member SET status = 'ready', execution_status = 'idle' WHERE name = 'qa'")
+
+    const res = await executeTeamMessage(
+      deps,
+      { to: "qa", text: "verify divide()", sync_worktree: true },
+      lead,
+      async () => ({ ok: true, status: "synced", newHead: "new-qa-sha", leadHead: "lead-sha-123", leadDirty: true }),
+      async () => 0,
+    )
+
+    expect(res).toContain("Worktree synced to lead HEAD")
+    expect(res).toContain("uncommitted local changes")
+  })
+
+  test("real git repo: dev merges divide(), lead commits, sync_worktree refreshes qa and qa's follow-up merges cleanly", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "ensemble-sync-git-"))
+    const devWt = join(repoDir, ".wt-dev")
+    const qaWt = join(repoDir, ".wt-qa")
+    const devBranch = "ensemble-dev"
+    const qaBranch = "ensemble-qa"
+
+    const git = async (args: string[], cwd = repoDir) => {
+      const res = await runCommand(["git", ...args], { cwd })
+      if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`)
+      return res.stdout.trim()
+    }
+
+    try {
+      await git(["init"])
+      await git(["config", "user.email", "test@example.com"])
+      await git(["config", "user.name", "Test User"])
+      writeFileSync(join(repoDir, "math.ts"), "export const add = (a: number, b: number) => a + b\n")
+      await git(["add", "math.ts"])
+      await git(["commit", "-m", "init"])
+
+      await git(["worktree", "add", "-b", devBranch, devWt])
+      await git(["worktree", "add", "-b", qaBranch, qaWt])
+      await git(["config", "user.email", "test@example.com"], devWt)
+      await git(["config", "user.name", "Test User"], devWt)
+      await git(["config", "user.email", "test@example.com"], qaWt)
+      await git(["config", "user.name", "Test User"], qaWt)
+
+      const localDeps = { ...setupDeps(), directory: repoDir }
+      await executeTeamCreate(localDeps, { name: "sync-real" }, lead)
+      const tId = teamId(localDeps, "sync-real")
+      insertMember(localDeps.db, tId, "dev", "sess-dev", "ready", "idle")
+      insertMember(localDeps.db, tId, "qa", "sess-qa", "ready", "idle")
+      localDeps.db.run("UPDATE team_member SET worktree_dir = ?, worktree_branch = ? WHERE team_id = ? AND name = 'dev'", [devWt, devBranch, tId])
+      localDeps.db.run("UPDATE team_member SET worktree_dir = ?, worktree_branch = ? WHERE team_id = ? AND name = 'qa'", [qaWt, qaBranch, tId])
+
+      // 1. dev implements divide() and commits
+      writeFileSync(
+        join(devWt, "math.ts"),
+        "export const add = (a: number, b: number) => a + b\nexport const divide = (a: number, b: number) => a / b\n",
+      )
+      await git(["add", "math.ts"], devWt)
+      await git(["commit", "-m", "feat: add divide()"], devWt)
+
+      // 2. Lead checkpoint-merges dev and commits to lead HEAD
+      const mergeDev = await executeTeamMerge(
+        localDeps, { member: "dev" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(mergeDev).toContain("Merged dev's changes")
+      await git(["add", "math.ts"])
+      await git(["commit", "-m", "integrate divide()"])
+
+      // 3. Lead wakes qa with sync_worktree: true -> qa gets divide()
+      const syncMsg = await executeTeamMessage(
+        localDeps,
+        { to: "qa", text: "Please add tests for divide()", sync_worktree: true },
+        lead,
+      )
+      expect(syncMsg).toContain("Worktree synced to lead HEAD")
+      expect(readFileSync(join(qaWt, "math.ts"), "utf8")).toContain("divide")
+
+      // 4. qa writes divide.test.ts and commits
+      writeFileSync(join(qaWt, "divide.test.ts"), "import { divide } from './math'\nconsole.log(divide(6, 2))\n")
+      await git(["add", "divide.test.ts"], qaWt)
+      await git(["commit", "-m", "test: divide()"], qaWt)
+
+      // 5. Lead checkpoint-merges qa -> ONLY divide.test.ts is applied cleanly!
+      const mergeQa = await executeTeamMerge(
+        localDeps, { member: "qa" }, lead,
+        mergeBranch, deleteBranch, getOverlappingFiles, countBranchCommits, checkWorktreeDirty, resolveBranchHead,
+      )
+      expect(mergeQa).toContain("Merged qa's changes")
+      expect(readFileSync(join(repoDir, "divide.test.ts"), "utf8")).toContain("divide(6, 2)")
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true })
+    }
   })
 })

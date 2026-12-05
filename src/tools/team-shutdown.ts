@@ -153,16 +153,21 @@ async function getBranchStatus(
   isDirty: IsDirtyFn,
   commitCount: CommitCountFn,
 ): Promise<string> {
-  const row = deps.db.query("SELECT worktree_branch FROM team_member WHERE team_id = ? AND name = ?")
-    .get(teamId, memberName) as { worktree_branch: string | null } | null
+  const row = deps.db.query("SELECT worktree_branch, last_merged_commit FROM team_member WHERE team_id = ? AND name = ?")
+    .get(teamId, memberName) as { worktree_branch: string | null; last_merged_commit: string | null } | null
   if (!row?.worktree_branch) return ""
 
   const branch = row.worktree_branch
+  const sinceCommit = row.last_merged_commit ?? undefined
   const parts: string[] = []
 
-  const commits = await commitCount(branch, deps.directory)
+  const commits = await commitCount(branch, deps.directory, sinceCommit)
   // Best-effort dirty check — worktree may already be deleted by session.abort() race
   const dirty = worktreeDir ? await isDirty(worktreeDir).catch(() => false) : false
+
+  if (row.last_merged_commit && commits === 0 && !dirty) {
+    return " All committed changes were already checkpoint-merged."
+  }
 
   if (commits > 0 && dirty) {
     parts.push(`${memberName} committed ${commits} change${commits !== 1 ? "s" : ""} and has uncommitted work.`)

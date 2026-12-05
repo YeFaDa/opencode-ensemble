@@ -157,26 +157,116 @@ describe("issue #3: completion loop prevention", () => {
     expect(promptCalls).toHaveLength(1)
   })
 
-  test("lead can force-deliver to a completed teammate via force:true", async () => {
+  test("lead can force-deliver a courtesy reply to a completed teammate via force:true", async () => {
     const { teamId, memberSession } = await spawnAndComplete("force-team", "henry")
     deps.client.calls.length = 0
 
     expect(hasReportedCompletion(deps.db, teamId, "henry")).toBe(true)
 
-    // Without force, existing guard behavior still holds (regression check)
-    const blocked = await executeTeamMessage(deps, { to: "henry", text: "round 2 debate prompt" }, leadSession)
+    // Pure courtesy reply without force is still suppressed
+    const blocked = await executeTeamMessage(deps, { to: "henry", text: "thanks henry!" }, leadSession)
     expect(blocked).toContain("completed")
     expect(deps.client.calls.filter(c => c.method === "session.promptAsync")).toHaveLength(0)
 
-    // With force:true, delivery proceeds despite the completion flag
-    const forced = await executeTeamMessage(deps, { to: "henry", text: "round 2 debate prompt", force: true }, leadSession)
+    // With force:true, delivery proceeds despite the completion flag and resets completion state
+    const forced = await executeTeamMessage(deps, { to: "henry", text: "thanks henry!", force: true }, leadSession)
     expect(forced).toBe("Message sent to henry.")
+    expect(hasReportedCompletion(deps.db, teamId, "henry")).toBe(false)
     const promptCalls = deps.client.calls.filter(c => {
       if (c.method !== "session.promptAsync") return false
       const args = c.args[0] as { sessionID: string }
       return args.sessionID === memberSession
     })
     expect(promptCalls).toHaveLength(1)
+  })
+
+  test("substantive lead follow-up wakes a ready completed teammate without force:true", async () => {
+    const { teamId, memberSession } = await spawnAndComplete("rewake-team", "kate")
+    deps.client.calls.length = 0
+
+    expect(hasReportedCompletion(deps.db, teamId, "kate")).toBe(true)
+
+    const result = await executeTeamMessage(deps, { to: "kate", text: "round 2: please add edge-case tests" }, leadSession)
+    expect(result).toBe("Message sent to kate.")
+    expect(hasReportedCompletion(deps.db, teamId, "kate")).toBe(false)
+
+    const promptCalls = deps.client.calls.filter(c => {
+      if (c.method !== "session.promptAsync") return false
+      const args = c.args[0] as { sessionID: string }
+      return args.sessionID === memberSession
+    })
+    expect(promptCalls).toHaveLength(1)
+  })
+
+  test("round-2 report wakes lead and resets reported_to_lead only on new round-2 reports", async () => {
+    const { teamId, memberSession } = await spawnAndComplete("round2-team", "leo")
+    deps.client.calls.length = 0
+
+    // Lead sends substantive round-2 task without force:true
+    await executeTeamMessage(deps, { to: "leo", text: "round 2: fix the parser edge case" }, leadSession)
+    expect(hasReportedCompletion(deps.db, teamId, "leo")).toBe(false)
+
+    // Leo sends a round-2 report BEFORE any busy status event arrives — lead wake must NOT be suppressed
+    deps.db.run("UPDATE team SET lead_status = 'idle' WHERE id = ?", [teamId])
+    await executeTeamMessage(deps, { to: "lead", text: "round 2 complete" }, memberSession)
+    await flushWakes()
+
+    const r2Msg = deps.db.query(
+      "SELECT wake_suppressed FROM team_message WHERE team_id = ? AND from_name = 'leo' AND content = 'round 2 complete'"
+    ).get(teamId) as { wake_suppressed: number }
+    expect(r2Msg.wake_suppressed).toBe(0)
+
+    // Transition busy -> ready marks reported_to_lead = 1 again
+    handleSessionStatusEvent(deps.db, deps.registry, memberSession, "busy")
+    handleSessionStatusEvent(deps.db, deps.registry, memberSession, "idle")
+    expect(hasReportedCompletion(deps.db, teamId, "leo")).toBe(true)
+
+    // Round 3: Lead wakes leo again, leo goes busy -> ready WITHOUT messaging lead -> reported_to_lead stays 0
+    await executeTeamMessage(deps, { to: "leo", text: "round 3: check formatting" }, leadSession)
+    handleSessionStatusEvent(deps.db, deps.registry, memberSession, "busy")
+    handleSessionStatusEvent(deps.db, deps.registry, memberSession, "idle")
+    expect(hasReportedCompletion(deps.db, teamId, "leo")).toBe(false)
+  })
+
+  test("messages to shutdown teammates never wake them even with substantive text", async () => {
+    const { teamId, memberSession } = await spawnAndComplete("shutdown-msg-team", "mia")
+    deps.db.run("UPDATE team_member SET status = 'shutdown' WHERE team_id = ? AND name = 'mia'", [teamId])
+    deps.client.calls.length = 0
+
+    const result = await executeTeamMessage(deps, { to: "mia", text: "please do round 2" }, leadSession)
+    expect(result).toContain("shutdown")
+    const promptCalls = deps.client.calls.filter(c => {
+      if (c.method !== "session.promptAsync") return false
+      const args = c.args[0] as { sessionID: string }
+      return args.sessionID === memberSession
+    })
+    expect(promptCalls).toHaveLength(0)
+  })
+
+  test("repeated non-forced lead re-wakes are capped by peerMessageLimit and overridable with force:true", async () => {
+    const { teamId, memberSession } = await spawnAndComplete("budget-rewake", "nina")
+    deps.config.peerMessageLimit = 2
+    deps.client.calls.length = 0
+
+    // First re-wake succeeds (1 < 2)
+    const first = await executeTeamMessage(deps, { to: "nina", text: "round 2: update docs" }, leadSession)
+    expect(first).toBe("Message sent to nina.")
+
+    // Nina finishes round 2
+    await executeTeamMessage(deps, { to: "lead", text: "docs updated" }, memberSession)
+    handleSessionStatusEvent(deps.db, deps.registry, memberSession, "busy")
+    handleSessionStatusEvent(deps.db, deps.registry, memberSession, "idle")
+    expect(hasReportedCompletion(deps.db, teamId, "nina")).toBe(true)
+    deps.client.calls.length = 0
+
+    // Second re-wake within window hits limit
+    const capped = await executeTeamMessage(deps, { to: "nina", text: "round 3: update changelog" }, leadSession)
+    expect(capped).toContain("rate limit")
+    expect(deps.client.calls.filter(c => c.method === "session.promptAsync")).toHaveLength(0)
+
+    // force:true overrides the rate limit
+    const forced = await executeTeamMessage(deps, { to: "nina", text: "round 3: update changelog", force: true }, leadSession)
+    expect(forced).toBe("Message sent to nina.")
   })
 
   test("force:true is rejected when the sender is not the lead", async () => {

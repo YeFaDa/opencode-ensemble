@@ -156,6 +156,64 @@ export function findTeamBySession(
   return undefined
 }
 
+/** Membership metadata for a session belonging to a shutdown/error member or archived team. */
+export interface InactiveTeamMembership {
+  teamId: string
+  teamName: string
+  teamStatus: string
+  role: "lead" | "member"
+  memberName?: string
+  memberStatus?: string
+}
+
+/**
+ * Look up a session's most recent team membership even after shutdown, error, or team archive.
+ * Used to gracefully discard late teammate messages and keep TUI inspection working for all members.
+ */
+export function findInactiveTeamMembership(
+  db: Database,
+  sessionId: string,
+): InactiveTeamMembership | undefined {
+  const memberRow = db.query(
+    `SELECT tm.team_id, tm.name as member_name, tm.status as member_status, t.name as team_name, t.status as team_status
+     FROM team_member tm
+     JOIN team t ON tm.team_id = t.id
+     WHERE tm.session_id = ?
+     ORDER BY (t.status = 'active') DESC, t.time_updated DESC
+     LIMIT 1`,
+  ).get(sessionId) as {
+    team_id: string
+    member_name: string
+    member_status: string
+    team_name: string
+    team_status: string
+  } | null
+  if (memberRow) {
+    return {
+      teamId: memberRow.team_id,
+      teamName: memberRow.team_name,
+      teamStatus: memberRow.team_status,
+      role: "member",
+      memberName: memberRow.member_name,
+      memberStatus: memberRow.member_status,
+    }
+  }
+
+  const leadRow = db.query(
+    "SELECT id, name, status FROM team WHERE lead_session_id = ? ORDER BY (status = 'active') DESC, time_updated DESC LIMIT 1",
+  ).get(sessionId) as { id: string; name: string; status: string } | null
+  if (leadRow) {
+    return {
+      teamId: leadRow.id,
+      teamName: leadRow.name,
+      teamStatus: leadRow.status,
+      role: "lead",
+    }
+  }
+
+  return undefined
+}
+
 /**
  * Get the session ID for a recipient by name.
  * "lead" resolves to the team's lead_session_id.

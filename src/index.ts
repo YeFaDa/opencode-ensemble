@@ -440,10 +440,10 @@ const plugin: Plugin = async (input) => {
     // Register all team tools
     tool: {
       team_create: tool({
-        description: "Create a new agent team. You become the team lead. Use this before spawning teammates.",
+        description: "Create a new agent team. You become the team lead. Both 'name' and optional 'project_name' must be lowercase alphanumeric with hyphens only (1-64 chars, e.g. 'team-smoke').",
         args: {
-          name: tool.schema.string().describe("Team name (lowercase alphanumeric with hyphens, 1-64 chars)"),
-          project_name: tool.schema.string().optional().describe("Project display name for first use of this working directory. If omitted, a short random name is generated."),
+          name: tool.schema.string().describe("Team name (lowercase alphanumeric with hyphens only, 1-64 chars, e.g. 'team-smoke')"),
+          project_name: tool.schema.string().optional().describe("Optional project display name for first use of this working directory (lowercase alphanumeric with hyphens only, 1-64 chars, e.g. 'team-smoke'; auto-generated if omitted)."),
         },
         async execute(args, ctx) {
           const result = await executeTeamCreate(deps, args, ctx.sessionID)
@@ -475,18 +475,20 @@ const plugin: Plugin = async (input) => {
 
       team_message: tool({
         description: "Send a message to a specific teammate or to the lead. Use 'lead' to message the team lead. " +
+          "Substantive lead follow-up messages wake ready teammates directly for follow-up rounds (courtesy-only replies stay suppressed). " +
           "Pass immediate: true (any member) to steer a busy recipient mid-turn or re-engage a completed peer within the peer-exchange budget. " +
           "Public messages post to the shared Swarm Board and route @mentions automatically. " +
-          "Lead only: pass force: true to override the completed-teammate guard regardless of budget, or pass 'model' (provider/model) to update a teammate's model in-place.",
+          "Lead only: pass force: true to force-deliver any message (including courtesy replies or beyond budget), pass sync_worktree: true to sync a ready teammate's clean worktree to lead's current HEAD before waking them, or pass 'model' (provider/model) to update a teammate's model in-place.",
         args: {
           to: tool.schema.string().describe("Recipient name ('lead' or teammate name)"),
           text: tool.schema.string().optional().describe("Message content (max 10KB). Optional only when 'model' is provided."),
           approve: tool.schema.boolean().optional().describe("Approve a teammate's plan (only when recipient has plan_approval='pending')"),
           reject: tool.schema.string().optional().describe("Reject a teammate's plan with reason (only when recipient has plan_approval='pending')"),
-          force: tool.schema.boolean().optional().describe("Lead only. Re-activate a teammate who already reported task completion (normally their session won't be woken again). Use for legitimate follow-on work — e.g. the next round of a multi-round debate — not for courtesy replies."),
+          force: tool.schema.boolean().optional().describe("Lead only. Force-deliver a message even if it looks like a courtesy reply or exceeds the re-wake budget."),
           model: tool.schema.string().optional().describe("Lead only: update the recipient teammate's model in-place, in 'provider/model' format (e.g. 'anthropic/claude-sonnet')."),
           immediate: tool.schema.boolean().optional().describe("Steer a busy recipient immediately mid-turn instead of waiting for idle."),
           visibility: tool.schema.enum(["public", "direct"]).optional().describe("Swarm Board visibility: 'public' (default) or 'direct' (private)."),
+          sync_worktree: tool.schema.boolean().optional().describe("Lead only. Sync a ready teammate's clean git worktree to lead's current HEAD before waking them (requires no unmerged commits on the teammate's branch)."),
         },
         async execute(args, ctx) {
           const result = await executeTeamMessage(deps, args, ctx.sessionID)
@@ -589,7 +591,7 @@ const plugin: Plugin = async (input) => {
       }),
 
       team_shutdown: tool({
-        description: "Request a teammate to shut down. The teammate finishes current work then stops. " +
+        description: "Permanently retire a teammate. The teammate finishes current work then stops (not required before checkpoint team_merge on a ready teammate). " +
           "Pass force: true to abort immediately without waiting.",
         args: {
           member: tool.schema.string().describe("Teammate name to shut down"),
@@ -656,9 +658,9 @@ const plugin: Plugin = async (input) => {
       }),
 
       team_merge: tool({
-        description: "Merge a shutdown teammate's branch into the working directory as unstaged changes. " +
-          "Use this after team_shutdown to review and integrate a teammate's work. " +
-          "The teammate must be shut down first.",
+        description: "Merge a teammate's branch into the working directory as unstaged changes. " +
+          "Works on ready (idle) teammates as an incremental checkpoint merge while keeping their session, context, and worktree alive for follow-up rounds, " +
+          "or on shutdown/error teammates for final merge and preserved-branch cleanup.",
         args: {
           member: tool.schema.string().describe("Teammate name whose branch to merge"),
         },

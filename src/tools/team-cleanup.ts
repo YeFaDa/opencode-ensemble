@@ -2,8 +2,8 @@ import type { ToolDeps } from "../types"
 import { requireLead, requireCanPurgeArchivedTeams, checkWorktreeDirty } from "./shared"
 import type { IsDirtyFn } from "./shared"
 import { spawnFailures } from "./team-spawn"
-import { getTeamResourceParts, mergeBranch, deleteBranch, preserveBranch, preservedBranchName, getOverlappingFiles, teamResourceSegment } from "./merge-helper"
-import type { MergeBranchFn, DeleteBranchFn, PreserveBranchFn, OverlapCheckFn } from "./merge-helper"
+import { getTeamResourceParts, mergeBranch, deleteBranch, preserveBranch, preservedBranchName, getOverlappingFiles, resolveBranchHead, teamResourceSegment } from "./merge-helper"
+import type { MergeBranchFn, DeleteBranchFn, PreserveBranchFn, OverlapCheckFn, ResolveBranchHeadFn } from "./merge-helper"
 import { log } from "../log"
 import { runCommand } from "../process"
 import { extractTrajectoryLessons, savePlaybookSnapshot } from "../playbook"
@@ -416,6 +416,7 @@ export async function executeTeamCleanup(
   _approvePurge?: PurgeApprovalFn,
   _listBranches?: ListBranchesFn,
   _branchExists?: BranchExistsFn,
+  resolveHead: ResolveBranchHeadFn = resolveBranchHead,
 ): Promise<string> {
   if (args.purge && args.purge.length > 0) {
     requireCanPurgeArchivedTeams(deps, sessionId)
@@ -453,8 +454,8 @@ export async function executeTeamCleanup(
 
   const teamInfo = requireLead(deps, sessionId)
 
-  const members = deps.db.query("SELECT name, session_id, status, worktree_dir, worktree_branch, workspace_id FROM team_member WHERE team_id = ?")
-    .all(teamInfo.teamId) as Array<{ name: string; session_id: string; status: string; worktree_dir: string | null; worktree_branch: string | null; workspace_id: string | null }>
+  const members = deps.db.query("SELECT name, session_id, status, worktree_dir, worktree_branch, workspace_id, last_merged_commit FROM team_member WHERE team_id = ?")
+    .all(teamInfo.teamId) as Array<{ name: string; session_id: string; status: string; worktree_dir: string | null; worktree_branch: string | null; workspace_id: string | null; last_merged_commit: string | null }>
 
   const active = members.filter(m => m.status !== "shutdown" && m.status !== "shutdown_requested" && m.status !== "error")
 
@@ -512,17 +513,27 @@ export async function executeTeamCleanup(
   if (unmerged.length > 0 && mergeOnCleanup) {
     for (const member of unmerged) {
       const branch = member.worktree_branch!
+      const sinceCommit = member.last_merged_commit ?? undefined
+      const headSha = await resolveHead(branch, deps.directory)
+      if (sinceCommit && headSha && sinceCommit === headSha) {
+        await delBranch(branch, deps.directory)
+        deps.db.run("UPDATE team_member SET worktree_branch = NULL WHERE team_id = ? AND name = ?", [teamInfo.teamId, member.name])
+        continue
+      }
       // Warn (but don't block) if lead has local changes to overlapping files
       try {
-        const overlap = await overlapCheck(branch, deps.directory)
+        const overlap = await overlapCheck(branch, deps.directory, sinceCommit)
         if (overlap.length > 0) {
           overlapWarnings.push(`${member.name}: ${overlap.join(", ")}`)
         }
       } catch { /* best effort */ }
-      const result = await merge(branch, deps.directory)
+      const result = await merge(branch, deps.directory, sinceCommit)
       if (result.ok) {
         await delBranch(branch, deps.directory)
-        deps.db.run("UPDATE team_member SET worktree_branch = NULL WHERE team_id = ? AND name = ?", [teamInfo.teamId, member.name])
+        deps.db.run(
+          "UPDATE team_member SET worktree_branch = NULL, last_merged_commit = COALESCE(?, last_merged_commit) WHERE team_id = ? AND name = ?",
+          [headSha, teamInfo.teamId, member.name],
+        )
         merged.push(`${member.name} (${branch})`)
       } else {
         log(`cleanup:merge:conflict member=${member.name} branch=${branch} err=${result.error}`)

@@ -10,6 +10,7 @@ export interface CommandResult {
 
 export interface CommandOptions {
   cwd?: string
+  input?: string | Buffer
 }
 
 function collect(stream: Readable | null, chunks: Buffer[]): void {
@@ -33,10 +34,16 @@ export function runCommand(args: string[], options: CommandOptions = {}): Promis
       resolve(result)
     }
 
+    const hasInput = options.input !== undefined
     const child = spawn(command, commandArgs, {
       cwd: options.cwd,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
     })
+
+    if (hasInput) {
+      child.stdin?.on("error", () => {})
+      child.stdin?.end(options.input)
+    }
 
     collect(child.stdout, stdout)
     collect(child.stderr, stderr)

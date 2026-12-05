@@ -1,6 +1,7 @@
 import type { Database } from "../db"
 import { log } from "../log"
 import { runCommand } from "../process"
+import { checkWorktreeDirty } from "./shared"
 
 /** Result of merging a single branch. */
 export interface MergeResult {
@@ -9,10 +10,13 @@ export interface MergeResult {
 }
 
 /** Injectable function for testing. */
-export type MergeBranchFn = (branch: string, cwd: string) => Promise<MergeResult>
+export type MergeBranchFn = (branch: string, cwd: string, sinceCommit?: string) => Promise<MergeResult>
 
 /** Injectable function for overlap detection before merge. */
-export type OverlapCheckFn = (branch: string, cwd: string) => Promise<string[]>
+export type OverlapCheckFn = (branch: string, cwd: string, sinceCommit?: string) => Promise<string[]>
+
+/** Injectable function for resolving a branch's tip commit SHA. */
+export type ResolveBranchHeadFn = (branch: string, cwd: string) => Promise<string | null>
 
 /** Injectable function for preserving a branch before worktree deletion. */
 export type PreserveBranchFn = (sourceBranch: string, targetBranch: string, cwd: string) => Promise<boolean>
@@ -112,11 +116,54 @@ export async function gitReset(cwd: string): Promise<void> {
 }
 
 /**
+ * Resolve the tip commit SHA of a git branch or ref. Returns null if the ref does not exist.
+ */
+export async function resolveBranchHead(branch: string, cwd: string): Promise<string | null> {
+  try {
+    const result = await runCommand(["git", "rev-parse", "--verify", "--quiet", `${branch}^{commit}`], { cwd })
+    if (result.exitCode !== 0) return null
+    const sha = result.stdout.trim()
+    return sha.length > 0 ? sha : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Incrementally apply commits between `sinceCommit` and `branch` into the working directory
+ * as unstaged changes using `git diff --binary | git apply`. Atomic: leaves working tree
+ * untouched if the patch fails to apply.
+ */
+export async function mergeBranchIncremental(sinceCommit: string, branch: string, cwd: string): Promise<MergeResult> {
+  const diff = await runCommand(["git", "diff", "--binary", `${sinceCommit}..${branch}`], { cwd })
+  if (diff.exitCode !== 0) {
+    const stderr = diff.stderr.trim()
+    log(`merge-helper:incremental-diff:failed range=${sinceCommit}..${branch} err=${stderr}`)
+    return { ok: false, error: stderr || `git diff exited with code ${diff.exitCode}` }
+  }
+  if (diff.stdout.length === 0) {
+    return { ok: true }
+  }
+
+  const apply = await runCommand(["git", "apply", "--whitespace=nowarn", "-"], { cwd, input: diff.stdout })
+  if (apply.exitCode !== 0) {
+    const stderr = apply.stderr.trim()
+    log(`merge-helper:incremental-apply:conflict range=${sinceCommit}..${branch} err=${stderr}`)
+    return { ok: false, error: stderr || `git apply exited with code ${apply.exitCode}` }
+  }
+  return { ok: true }
+}
+
+/**
  * Squash merge a branch into the working directory as unstaged changes.
+ * When `sinceCommit` is provided, applies only the incremental diff since that commit.
  * No stashing — existing unstaged changes from previous merges are preserved.
  * If the merge conflicts, the lead resolves it with git.
  */
-export async function mergeBranch(branch: string, cwd: string): Promise<MergeResult> {
+export async function mergeBranch(branch: string, cwd: string, sinceCommit?: string): Promise<MergeResult> {
+  if (sinceCommit) {
+    return mergeBranchIncremental(sinceCommit, branch, cwd)
+  }
   const result = await mergeBranchRaw(branch, cwd)
   if (!result.ok) return result
   await gitReset(cwd)
@@ -127,13 +174,18 @@ export async function mergeBranch(branch: string, cwd: string): Promise<MergeRes
  * Detect files that both the lead (local changes) and the agent (branch) modified.
  * Returns the list of overlapping file paths, or empty if safe to merge.
  */
-export async function getOverlappingFiles(branch: string, cwd: string): Promise<string[]> {
+export async function getOverlappingFiles(branch: string, cwd: string, sinceCommit?: string): Promise<string[]> {
   const run = async (args: string[]) => {
     const result = await runCommand(["git", ...args], { cwd })
     if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed with exit code ${result.exitCode}`)
     return result.stdout.split("\n").filter(Boolean)
   }
-  const agentFiles = new Set(await run(["diff", "--name-only", "HEAD", branch]))
+  const diffRange = sinceCommit ? `${sinceCommit}..${branch}` : "HEAD"
+  const agentFiles = new Set(
+    sinceCommit
+      ? await run(["diff", "--name-only", diffRange])
+      : await run(["diff", "--name-only", "HEAD", branch]),
+  )
   const localChanged = await run(["diff", "--name-only", "HEAD"])
   const localUntracked = await run(["ls-files", "--others", "--exclude-standard"])
   const localFiles = [...new Set([...localChanged, ...localUntracked])]
@@ -145,4 +197,74 @@ export async function getOverlappingFiles(branch: string, cwd: string): Promise<
  */
 export function preservedBranchName(projectName: string, teamName: string, teamId: string, memberName: string): string {
   return `ensemble/preserved/${resourcePart(projectName)}/${teamResourceSegment(teamName, teamId)}/${resourcePart(memberName)}`
+}
+
+/** Result of syncing a teammate's worktree with the lead's current HEAD. */
+export interface SyncWorktreeResult {
+  ok: boolean
+  status: "synced" | "up_to_date" | "dirty_worktree" | "conflict" | "error"
+  newHead?: string
+  leadHead?: string
+  leadDirty?: boolean
+  error?: string
+}
+
+/** Injectable function for syncing a teammate's worktree with the lead's HEAD. */
+export type SyncWorktreeFn = (worktreeDir: string, leadDir: string) => Promise<SyncWorktreeResult>
+
+/**
+ * Sync a clean teammate worktree up to the lead's current HEAD commit via `git merge --no-edit`.
+ * Aborts cleanly on conflict and never touches uncommitted teammate changes.
+ */
+export async function syncWorktreeWithLead(worktreeDir: string, leadDir: string): Promise<SyncWorktreeResult> {
+  const leadHead = await resolveBranchHead("HEAD", leadDir)
+  if (!leadHead) {
+    return { ok: false, status: "error", error: "Could not resolve lead HEAD commit." }
+  }
+  const leadDirty = await checkWorktreeDirty(leadDir)
+
+  if (await checkWorktreeDirty(worktreeDir)) {
+    return {
+      ok: false,
+      status: "dirty_worktree",
+      leadHead,
+      leadDirty,
+      error: "Teammate worktree has uncommitted changes.",
+    }
+  }
+
+  const ancestorCheck = await runCommand(["git", "merge-base", "--is-ancestor", leadHead, "HEAD"], { cwd: worktreeDir })
+  if (ancestorCheck.exitCode === 0) {
+    const currentHead = await resolveBranchHead("HEAD", worktreeDir)
+    return {
+      ok: true,
+      status: "up_to_date",
+      newHead: currentHead ?? undefined,
+      leadHead,
+      leadDirty,
+    }
+  }
+
+  const mergeRes = await runCommand(["git", "merge", "--no-edit", leadHead], { cwd: worktreeDir })
+  if (mergeRes.exitCode !== 0) {
+    const stderr = mergeRes.stderr.trim() || mergeRes.stdout.trim()
+    log(`merge-helper:sync-worktree:conflict dir=${worktreeDir} leadHead=${leadHead} err=${stderr}`)
+    await runCommand(["git", "merge", "--abort"], { cwd: worktreeDir })
+    return {
+      ok: false,
+      status: "conflict",
+      leadHead,
+      leadDirty,
+      error: stderr || `git merge exited with code ${mergeRes.exitCode}`,
+    }
+  }
+
+  const newHead = await resolveBranchHead("HEAD", worktreeDir)
+  return {
+    ok: true,
+    status: "synced",
+    newHead: newHead ?? undefined,
+    leadHead,
+    leadDirty,
+  }
 }

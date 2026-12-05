@@ -49,6 +49,28 @@ describe("team_message", () => {
       .rejects.toThrow("not in a team")
   })
 
+  test("discards late team_message gracefully after member shutdown", async () => {
+    deps.db.run("UPDATE team_member SET status = 'shutdown' WHERE team_id = 't1' AND name = 'alice'")
+    deps.registry.unregister("sess-alice")
+    deps.client.calls.length = 0
+
+    const res = await executeTeamMessage(deps, { to: "lead", text: "late wrap-up" }, "sess-alice")
+    expect(res).toContain("already shutdown")
+    expect(res).toContain("discarded")
+    expect(deps.client.calls.filter((c) => c.method === "session.promptAsync")).toHaveLength(0)
+  })
+
+  test("discards late team_broadcast gracefully after team archive", async () => {
+    deps.db.run("UPDATE team SET status = 'archived' WHERE id = 't1'")
+    deps.registry.unregisterTeam("t1")
+    deps.client.calls.length = 0
+
+    const res = await executeTeamBroadcast(deps, { text: "late broadcast" }, "sess-alice")
+    expect(res).toContain("already been archived")
+    expect(res).toContain("discarded")
+    expect(deps.client.calls.filter((c) => c.method === "session.promptAsync")).toHaveLength(0)
+  })
+
   test("queues message if peer recipient not yet spawned", async () => {
     const result = await executeTeamMessage(deps, { to: "unknown", text: "hi" }, "sess-alice")
     expect(result).toContain("queued")

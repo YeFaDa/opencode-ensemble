@@ -1,5 +1,5 @@
 import type { ToolDeps } from "../types"
-import { requireTeamMember } from "./shared"
+import { findTeamBySession, findInactiveTeamMembership } from "../types"
 import { broadcastBoardMessage, markDelivered, hasReportedCompletion } from "../messaging"
 import { getSessionSelection } from "../member-model"
 import { log } from "../log"
@@ -16,7 +16,19 @@ export async function executeTeamBroadcast(
   args: { text: string; immediate?: boolean },
   sessionId: string,
 ): Promise<string> {
-  const teamInfo = requireTeamMember(deps, sessionId)
+  const activeTeam = findTeamBySession(deps.db, deps.registry, sessionId)
+  if (!activeTeam) {
+    const inactive = findInactiveTeamMembership(deps.db, sessionId)
+    if (inactive && inactive.role === "member") {
+      log(`team_broadcast:late-discard member=${inactive.memberName ?? "unknown"} team=${inactive.teamName} teamStatus=${inactive.teamStatus} memberStatus=${inactive.memberStatus ?? "unknown"}`)
+      if (inactive.teamStatus === "archived") {
+        return `Team "${inactive.teamName}" has already been archived — late message discarded. You can stop now.`
+      }
+      return `Your session in team "${inactive.teamName}" is already ${inactive.memberStatus ?? "inactive"} — late message discarded. You can stop now.`
+    }
+    throw new Error("This session is not in a team.")
+  }
+  const teamInfo = activeTeam
 
   const senderName = teamInfo.role === "lead" ? "lead" : (teamInfo.memberName ?? "unknown")
   const senderParent = getMemberParent(deps.db, teamInfo.teamId, senderName)

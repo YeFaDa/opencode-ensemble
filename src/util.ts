@@ -36,7 +36,10 @@ export function generateProjectName(): string {
 /** Validate a project display name. Returns an error if invalid. */
 export function validateProjectName(name: string): string | undefined {
   if (name.length < 1 || name.length > 64) return "Project name must be 1-64 characters"
-  if (!NAME_PATTERN.test(name)) return "Project name must be lowercase alphanumeric with hyphens only"
+  if (!NAME_PATTERN.test(name)) {
+    const suggested = name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "my-project"
+    return `Project name "${name}" must be lowercase alphanumeric with hyphens only (1-64 chars, e.g. "${suggested}")`
+  }
   return undefined
 }
 

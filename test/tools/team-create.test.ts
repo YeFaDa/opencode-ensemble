@@ -34,9 +34,25 @@ describe("team_create", () => {
     expect(project.name).toBe("silver-river")
   })
 
-  test("rejects invalid explicit project name", async () => {
-    await expect(executeTeamCreate(deps, { name: "my-team", project_name: "Silver River" }, "lead-sess"))
-      .rejects.toThrow("Project name")
+  test("rejects invalid explicit project name with suggested slug", async () => {
+    await expect(executeTeamCreate(deps, { name: "my-team", project_name: "Team Smoke" }, "lead-sess"))
+      .rejects.toThrow(/Project name.*team-smoke/)
+  })
+
+  test("warns in English when created in a non-git directory", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const nonGitDir = mkdtempSync(join(tmpdir(), "ensemble-nongit-create-"))
+    deps.directory = nonGitDir
+    try {
+      const result = await executeTeamCreate(deps, { name: "my-team" }, "lead-sess")
+      expect(result).toContain("not a git repository")
+      expect(result).toContain("worktree: false")
+      expect(result).toContain("git init")
+    } finally {
+      rmSync(nonGitDir, { recursive: true, force: true })
+    }
   })
 
   test("rejects duplicate team name", async () => {

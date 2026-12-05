@@ -2,6 +2,8 @@ import type { ToolDeps } from "../types"
 import { generateId, generateProjectName, validateProjectName, validateTeamName } from "../util"
 import { findTeamBySession } from "../types"
 import { isSessionAlive } from "../recovery"
+import { isGitRepository } from "./shared"
+import type { IsGitRepoFn } from "./shared"
 
 /**
  * Execute the team_create tool. Creates a new team with the caller as lead.
@@ -10,6 +12,7 @@ export async function executeTeamCreate(
   deps: ToolDeps,
   args: { name: string; project_name?: string },
   sessionId: string,
+  checkGitRepo: IsGitRepoFn = isGitRepository,
 ): Promise<string> {
   const nameError = validateTeamName(args.name)
   if (nameError) throw new Error(nameError)
@@ -54,5 +57,10 @@ export async function executeTeamCreate(
   )
   deps.onStateChange?.(id, "team_create")
 
-  return `Team "${args.name}" created. You are the lead. Use team_spawn to add teammates.`
+  const isGit = await checkGitRepo(deps.directory).catch(() => true)
+  const nonGitHint = isGit
+    ? ""
+    : `\nNote: "${deps.directory}" is not a git repository. Pass worktree: false on team_spawn (or run \`git init\` first) because worktree isolation requires a git repository.`
+
+  return `Team "${args.name}" created. You are the lead. Use team_spawn to add teammates.${nonGitHint}`
 }

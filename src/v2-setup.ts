@@ -14,7 +14,7 @@ import { checkToolIsolation, shouldNudgeIdleMember } from "./hooks"
 import { hasReportedCompletion } from "./messaging"
 import { enrichToolError } from "./tool-arg-hint"
 import { rehydrateRegistry } from "./recovery"
-import { findTeamBySession } from "./types"
+import { findTeamBySession, findInactiveTeamMembership } from "./types"
 import { loadConfig } from "./config"
 import { TokenBucket } from "./rate-limit"
 import { ActivityBuffer, recordFromToolBefore, recordFromToolAfter } from "./activity"
@@ -252,8 +252,18 @@ export async function setupEnsemble(
       },
       teamContext: async (input) => {
         const sessionID = (input as { sessionID?: string }).sessionID ?? ""
-        const teamInfo = findTeamBySession(db, registry, sessionID)
-        if (!teamInfo) {
+        const activeInfo = findTeamBySession(db, registry, sessionID)
+        const inactiveInfo = activeInfo ? undefined : findInactiveTeamMembership(db, sessionID)
+        const teamRef = activeInfo
+          ? { teamId: activeInfo.teamId, teamName: activeInfo.teamName, teamStatus: "active" as const }
+          : inactiveInfo
+            ? {
+                teamId: inactiveInfo.teamId,
+                teamName: inactiveInfo.teamName,
+                teamStatus: inactiveInfo.teamStatus === "archived" ? ("archived" as const) : ("active" as const),
+              }
+            : undefined
+        if (!teamRef) {
           return {
             team: null,
             dashboardUrl,
@@ -265,14 +275,14 @@ export async function setupEnsemble(
         }
         const teamRow = db
           .query("SELECT lead_session_id, project_id FROM team WHERE id = ?")
-          .get(teamInfo.teamId) as { lead_session_id: string; project_id: string } | null
+          .get(teamRef.teamId) as { lead_session_id: string; project_id: string } | null
         const now = Date.now()
         const memberRows = db
           .query(
             `SELECT name, status, session_id, parent_member, plan_approval, retry_until, last_nudged_at
              FROM team_member WHERE team_id = ? ORDER BY time_created ASC`,
           )
-          .all(teamInfo.teamId) as Array<{
+          .all(teamRef.teamId) as Array<{
           name: string
           status: string
           session_id: string
@@ -283,7 +293,7 @@ export async function setupEnsemble(
         }>
         const inProgressTasks = db
           .query("SELECT assignee, content FROM team_task WHERE team_id = ? AND status = 'in_progress'")
-          .all(teamInfo.teamId) as Array<{ assignee: string | null; content: string }>
+          .all(teamRef.teamId) as Array<{ assignee: string | null; content: string }>
         const taskByAssignee = new Map<string, string>()
         for (const t of inProgressTasks) {
           if (t.assignee && !taskByAssignee.has(t.assignee)) {
@@ -303,26 +313,28 @@ export async function setupEnsemble(
         }))
         const pending = (
           db.query("SELECT COUNT(*) as c FROM team_task WHERE team_id = ? AND status != 'completed'").get(
-            teamInfo.teamId,
+            teamRef.teamId,
           ) as { c: number }
         ).c
         const done = (
           db.query("SELECT COUNT(*) as c FROM team_task WHERE team_id = ? AND status = 'completed'").get(
-            teamInfo.teamId,
+            teamRef.teamId,
           ) as { c: number }
         ).c
-        const board = getRecentBoardMessages(db, teamInfo.teamId, 6).map((entry) => ({
+        const board = getRecentBoardMessages(db, teamRef.teamId, 200).map((entry) => ({
           seq: entry.seq,
           from: entry.from,
           to: entry.to,
-          preview: makeBoardPreview(entry.content, 100),
+          preview: makeBoardPreview(entry.content, 240),
+          content: entry.content,
           time: entry.timeCreated,
         }))
         const playbookVersion = teamRow?.project_id
           ? (getActivePlaybook(db, teamRow.project_id)?.version ?? null)
           : null
         return {
-          team: teamInfo.teamName,
+          team: teamRef.teamName,
+          teamStatus: teamRef.teamStatus,
           ...(teamRow?.lead_session_id ? { leadSessionID: teamRow.lead_session_id } : {}),
           dashboardUrl,
           playbookVersion,

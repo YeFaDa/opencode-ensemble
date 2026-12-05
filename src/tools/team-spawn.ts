@@ -1,6 +1,7 @@
 import type { ToolDeps, PermissionRule } from "../types"
 import { validateMemberName } from "../util"
-import { requireLead, requireTeamMember } from "./shared"
+import { requireLead, requireTeamMember, isGitRepository } from "./shared"
+import type { IsGitRepoFn } from "./shared"
 import { claimTask } from "./team-claim"
 import { notifyLead } from "../notify"
 import { releaseMemberTasks } from "../tasks"
@@ -70,6 +71,7 @@ export async function executeTeamSpawn(
   deps: ToolDeps,
   args: { name: string; agent?: string | null; prompt: string; model?: string; claim_task?: string; worktree?: boolean; plan_approval?: boolean; helper?: boolean },
   sessionId: string,
+  checkGitRepo: IsGitRepoFn = isGitRepository,
 ): Promise<string> {
   // Normalize agent: the tool schema defaults to "build", but Zod's .default()
   // only fires on undefined — an explicit null slips through and would violate
@@ -125,8 +127,14 @@ export async function executeTeamSpawn(
   // Create worktree if enabled
   let worktreeDir: string | null = null
   let worktreeBranch: string | null = null
+  let worktreeError: string | null = null
 
   if (useWorktree) {
+    if (!(await checkGitRepo(deps.directory))) {
+      throw new Error(
+        `Cannot create git worktree for "${args.name}": "${deps.directory}" is not a git repository. Pass worktree: false on team_spawn to share the directory, or run \`git init\` first.`,
+      )
+    }
     const resource = getTeamResourceParts(deps.db, teamInfo.teamId)
     const worktreeName = teamWorktreeName(resource.projectName, resource.teamName, resource.teamId, args.name)
     try {
@@ -141,7 +149,8 @@ export async function executeTeamSpawn(
       }
       log(`spawn:worktree:done name=${args.name} dir=${worktreeDir}`)
     } catch (err) {
-      log(`spawn:worktree:failed name=${args.name} err=${err instanceof Error ? err.message : String(err)}`)
+      worktreeError = err instanceof Error ? err.message : String(err)
+      log(`spawn:worktree:failed name=${args.name} err=${worktreeError}`)
       try {
         await deps.client.tui.showToast({
           title: "Team",
@@ -509,7 +518,7 @@ export async function executeTeamSpawn(
   context.push("</task-result>")
   const lastStep = !isReadOnly && worktreeBranch ? "4" : !isReadOnly ? "3" : "2"
   context.push(
-    `${lastStep}. STOP. Do not send follow-up confirmations, status updates, or 'standing by' messages.`,
+    `${lastStep}. STOP and wait — you remain available at zero cost for follow-up tasks via team_message. Do not send follow-up confirmations, status updates, or 'standing by' messages.`,
     "",
     "If you are blocked:",
     `- Send ONE message to ${reportLabel} via team_message describing the specific blocker (pass immediate: true if urgent) and wait for ${reportTarget}'s guidance rather than guessing.`,
@@ -596,7 +605,7 @@ export async function executeTeamSpawn(
   // Covers both failure modes: no worktree at all (shared directory) or a
   // worktree whose branch could not be created (unmergeable detached HEAD).
   const isolationInfo = useWorktree && !worktreeBranch
-    ? ` (WARNING: worktree isolation did not complete — ${args.name} may share your working directory or lack a mergeable branch; edits can collide and team_merge may fail)`
+    ? ` (WARNING: worktree isolation did not complete${worktreeError ? `: ${worktreeError}` : ""} — ${args.name} may share your working directory or lack a mergeable branch; edits can collide and team_merge may fail)`
     : ""
   const planInfo = usePlanApproval ? " [plan mode — will send plan for approval]" : ""
   const claimInfo = claimedTaskContent

@@ -919,6 +919,7 @@ describe("team_spawn — AGENTS.md NOT loaded into context", () => {
         name: "alice",
         agent: "build",
         prompt: "Fix tests",
+        worktree: false,
       }, "lead-sess")
 
       const promptCall = deps.client.calls.find(c => c.method === "session.promptAsync")
@@ -1079,4 +1080,36 @@ describe("team_spawn — timeout on session.create / worktree.create", () => {
     expect(result).toContain("spawned")
     expect(result).not.toContain("branch:")
   }, 10000)
+})
+
+describe("team_spawn — non-git directory pre-check", () => {
+  let deps: ReturnType<typeof setupDeps>
+
+  beforeEach(() => {
+    deps = setupDeps()
+    insertTeam(deps.db, "t1", "my-team", "lead-sess")
+  })
+
+  test("rejects default worktree spawn in a non-git directory with clear English hint, and allows worktree: false", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const nonGitDir = mkdtempSync(join(tmpdir(), "ensemble-nongit-spawn-"))
+    deps.directory = nonGitDir
+    try {
+      await expect(
+        executeTeamSpawn(deps, { name: "alice", agent: "build", prompt: "Fix tests" }, "lead-sess"),
+      ).rejects.toThrow(/not a git repository[\s\S]*worktree: false[\s\S]*git init/)
+
+      const ok = await executeTeamSpawn(
+        deps,
+        { name: "alice", agent: "build", prompt: "Fix tests", worktree: false },
+        "lead-sess",
+      )
+      expect(ok).toContain("alice")
+      expect(ok).toContain("spawned")
+    } finally {
+      rmSync(nonGitDir, { recursive: true, force: true })
+    }
+  })
 })

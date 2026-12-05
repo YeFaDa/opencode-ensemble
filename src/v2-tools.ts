@@ -80,12 +80,21 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
   await domain.transform((editor) => {
     editor.add({
       name: "team_create",
-      description: "Create a new agent team. You become the team lead. Use this before spawning teammates.",
+      description:
+        "Create a new agent team. You become the team lead. Both 'name' and optional 'project_name' must be lowercase alphanumeric with hyphens only (1-64 chars, e.g. 'team-smoke').",
       input: {
         type: "object",
         properties: {
-          name: str("Team name (lowercase alphanumeric with hyphens, 1-64 chars)"),
-          project_name: str("Project display name for first use of this working directory."),
+          name: {
+            type: "string",
+            pattern: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            description: "Team name (lowercase alphanumeric with hyphens only, 1-64 chars, e.g. 'team-smoke')",
+          },
+          project_name: {
+            type: "string",
+            pattern: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            description: "Optional project display name for first use of this working directory (lowercase alphanumeric with hyphens only, 1-64 chars, e.g. 'team-smoke'; auto-generated if omitted).",
+          },
         },
         required: ["name"],
         additionalProperties: false,
@@ -121,9 +130,10 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
       name: "team_message",
       description:
         "Send a message to a specific teammate or to the lead. Use 'lead' to message the team lead. " +
+        "Substantive lead follow-up messages wake ready teammates directly for follow-up rounds (courtesy-only replies stay suppressed). " +
         "Pass immediate: true (any member) to steer a busy recipient mid-turn or re-engage a completed peer within the peer-exchange budget. " +
         "Public messages post to the shared Swarm Board and route @mentions automatically. " +
-        "Lead only: pass force: true to override the completed-teammate guard regardless of budget, or pass 'model' (provider/model) to update a teammate's model in-place.",
+        "Lead only: pass force: true to force-deliver any message (including courtesy replies or beyond budget), pass sync_worktree: true to sync a ready teammate's clean worktree to lead's current HEAD before waking them, or pass 'model' (provider/model) to update a teammate's model in-place.",
       input: {
         type: "object",
         properties: {
@@ -131,10 +141,11 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
           text: str("Message content (max 10KB). Optional only when 'model' is provided."),
           approve: bool("Approve a teammate's plan (only when recipient has plan_approval='pending')", false),
           reject: str("Reject a teammate's plan with reason (only when recipient has plan_approval='pending')"),
-          force: bool("Lead only. Re-activate a teammate who already reported task completion.", false),
+          force: bool("Lead only. Force-deliver a message even if it looks like a courtesy reply or exceeds the re-wake budget.", false),
           model: str("Lead only: update the recipient teammate's model in-place, in 'provider/model' format."),
           immediate: bool("Steer a busy recipient immediately mid-turn instead of waiting for idle.", false),
           visibility: { type: "string", enum: ["public", "direct"], description: "Swarm Board visibility: 'public' (default) or 'direct' (private)." },
+          sync_worktree: bool("Lead only. Sync a ready teammate's clean git worktree to lead's current HEAD before waking them (requires no unmerged commits on the teammate's branch).", false),
         },
         required: ["to"],
         additionalProperties: false,
@@ -267,7 +278,7 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
     editor.add({
       name: "team_shutdown",
       description:
-        "Request a teammate to shut down. The teammate finishes current work then stops. Pass force: true to abort immediately without waiting.",
+        "Permanently retire a teammate. The teammate finishes current work then stops (not required before checkpoint team_merge on a ready teammate). Pass force: true to abort immediately without waiting.",
       input: {
         type: "object",
         properties: {
@@ -325,7 +336,7 @@ export async function registerV2Tools(domain: V2ToolDomain, deps: ToolDeps): Pro
     editor.add({
       name: "team_merge",
       description:
-        "Merge a shutdown teammate's branch into the working directory as unstaged changes. Use this after team_shutdown to review and integrate a teammate's work. The teammate must be shut down first.",
+        "Merge a teammate's branch into the working directory as unstaged changes. Works on ready (idle) teammates as an incremental checkpoint merge while keeping their session, context, and worktree alive for follow-up rounds, or on shutdown/error teammates for final merge and preserved-branch cleanup.",
       input: {
         type: "object",
         properties: { member: str("Teammate name whose branch to merge") },

@@ -65,8 +65,8 @@ export function handleSessionStatusEvent(
   const team = db.query("SELECT status FROM team WHERE id = ?").get(entry.teamId) as { status: string } | null
   if (!team || team.status === "archived") return undefined
 
-  const member = db.query("SELECT status, execution_status FROM team_member WHERE team_id = ? AND name = ?")
-    .get(entry.teamId, entry.memberName) as { status: string; execution_status: string } | null
+  const member = db.query("SELECT status, execution_status, reported_to_lead, last_wake_msg_rowid FROM team_member WHERE team_id = ? AND name = ?")
+    .get(entry.teamId, entry.memberName) as { status: string; execution_status: string; reported_to_lead: number; last_wake_msg_rowid: number } | null
   if (!member) return undefined
 
   if (status === "idle") {
@@ -81,12 +81,12 @@ export function handleSessionStatusEvent(
     if (newStatus === "shutdown") {
       releaseMemberTasks(db, entry.teamId, entry.memberName)
     }
-    // Mark teammate as having reported if they sent at least one message to lead (issue #3).
+    // Mark teammate as having reported if they sent at least one message to lead since last wake (issue #3).
     // Set on busy→ready transition so Q&A messages during work don't prematurely block delivery.
     if (member.status === "busy" && newStatus === "ready") {
       const leadMsgCount = (db.query(
-        "SELECT COUNT(*) as c FROM team_message WHERE team_id = ? AND from_name = ? AND to_name = 'lead'"
-      ).get(entry.teamId, entry.memberName) as { c: number }).c
+        "SELECT COUNT(*) as c FROM team_message WHERE team_id = ? AND from_name = ? AND to_name = 'lead' AND rowid > ?"
+      ).get(entry.teamId, entry.memberName, member.last_wake_msg_rowid) as { c: number }).c
       if (leadMsgCount > 0) {
         db.run(
           "UPDATE team_member SET reported_to_lead = 1 WHERE team_id = ? AND name = ?",
@@ -98,11 +98,25 @@ export function handleSessionStatusEvent(
   } else if (status === "busy") {
     if (member.status === "ready" || member.status === "error") {
       // Reset reported_to_lead so re-activated teammates can receive messages again (issue #3).
-      // INVARIANT: every promptAsync delivery path must check hasReportedCompletion() to prevent loops.
-      db.run(
-        "UPDATE team_member SET status = 'busy', execution_status = 'running', reported_to_lead = 0, time_updated = ? WHERE team_id = ? AND name = ?",
-        [Date.now(), entry.teamId, entry.memberName]
-      )
+      // Only advance last_wake_msg_rowid when reported_to_lead was 1; if it was already reset
+      // by team_message, preserve that wake marker so messages sent between wake and busy still count.
+      if (member.reported_to_lead === 1) {
+        db.run(
+          `UPDATE team_member
+           SET status = 'busy',
+               execution_status = 'running',
+               reported_to_lead = 0,
+               last_wake_msg_rowid = COALESCE((SELECT MAX(rowid) FROM team_message WHERE team_id = ?), 0),
+               time_updated = ?
+           WHERE team_id = ? AND name = ?`,
+          [entry.teamId, Date.now(), entry.teamId, entry.memberName]
+        )
+      } else {
+        db.run(
+          "UPDATE team_member SET status = 'busy', execution_status = 'running', time_updated = ? WHERE team_id = ? AND name = ?",
+          [Date.now(), entry.teamId, entry.memberName]
+        )
+      }
       return { memberName: entry.memberName, teamId: entry.teamId, from: member.status, to: "busy" }
     }
     // Freshly-spawned member: inserted as busy/starting before the session's

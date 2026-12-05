@@ -1,17 +1,37 @@
+import { existsSync } from "node:fs"
 import type { ToolDeps } from "../types"
 import { findTeamBySession } from "../types"
 import { runCommand } from "../process"
+
+/** Function type for git repository check — injectable for testing. */
+export type IsGitRepoFn = (dir: string) => Promise<boolean>
+
+/**
+ * Return true if `dir` is inside a git work tree. Returns true for
+ * non-existent virtual paths (e.g. unit-test fixtures) so only real
+ * non-git directories on disk trigger pre-check warnings/errors.
+ */
+export async function isGitRepository(dir: string): Promise<boolean> {
+  if (!dir || !existsSync(dir)) return true
+  try {
+    const result = await runCommand(["git", "-C", dir, "rev-parse", "--is-inside-work-tree"])
+    return result.exitCode === 0 && result.stdout.trim() === "true"
+  } catch {
+    return false
+  }
+}
 
 /** Function type for dirty worktree check — injectable for testing. */
 export type IsDirtyFn = (dir: string) => Promise<boolean>
 
 /** Function type for counting commits on a branch — injectable for testing. */
-export type CommitCountFn = (branch: string, cwd: string) => Promise<number>
+export type CommitCountFn = (branch: string, cwd: string, sinceCommit?: string) => Promise<number>
 
-/** Count commits a branch has ahead of HEAD. Approximate — may include base divergence. Returns -1 if check fails. */
-export async function countBranchCommits(branch: string, cwd: string): Promise<number> {
+/** Count commits a branch has ahead of HEAD (or `sinceCommit`). Approximate — may include base divergence. Returns -1 if check fails. */
+export async function countBranchCommits(branch: string, cwd: string, sinceCommit?: string): Promise<number> {
   try {
-    const result = await runCommand(["git", "rev-list", "--count", `HEAD..${branch}`], { cwd })
+    const base = sinceCommit ?? "HEAD"
+    const result = await runCommand(["git", "rev-list", "--count", `${base}..${branch}`], { cwd })
     if (result.exitCode !== 0) return -1
     const n = Number.parseInt(result.stdout.trim(), 10)
     return Number.isNaN(n) ? -1 : n

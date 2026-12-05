@@ -331,6 +331,30 @@ describe("schema migrations", () => {
     const row = db.query("SELECT * FROM team_member WHERE team_id = ?").get("t1")
     expect(row).toBeNull()
   })
+
+  test("migration 16 adds last_merged_commit and last_wake_msg_rowid to team_member", () => {
+    const freshDb = new Database(":memory:")
+    freshDb.exec("PRAGMA foreign_keys = ON")
+
+    // Apply migrations 1..15, insert an existing row, then upgrade to 16
+    for (let i = 0; i < 15; i++) {
+      freshDb.exec(MIGRATIONS[i]!)
+      freshDb.exec(`PRAGMA user_version = ${i + 1}`)
+    }
+    freshDb.run("INSERT INTO project (id, name, path, status, time_created, time_updated) VALUES ('/tmp/p16', 'p16', '/tmp/p16', 'active', 1, 1)")
+    freshDb.run("INSERT INTO team (id, name, project_id, lead_session_id, status, delegate, time_created, time_updated) VALUES ('t16', 'team16', '/tmp/p16', 'lead-1', 'active', 0, 1, 1)")
+    freshDb.run("INSERT INTO team_member (team_id, name, session_id, agent, status, execution_status, time_created, time_updated) VALUES ('t16', 'alice', 'sess-a', 'build', 'ready', 'idle', 1, 1)")
+
+    applyMigrations(freshDb)
+
+    const version = freshDb.query("PRAGMA user_version").get() as { user_version: number }
+    expect(version.user_version).toBe(16)
+
+    const row = freshDb.query("SELECT last_merged_commit, last_wake_msg_rowid FROM team_member WHERE team_id = 't16' AND name = 'alice'")
+      .get() as { last_merged_commit: string | null; last_wake_msg_rowid: number }
+    expect(row).toEqual({ last_merged_commit: null, last_wake_msg_rowid: 0 })
+    freshDb.close()
+  })
 })
 
 describe("createDb", () => {

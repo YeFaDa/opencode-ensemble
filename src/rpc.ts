@@ -34,6 +34,7 @@ export const EnsembleRpc = Rpc.define({
         type: "object",
         properties: {
           team: { type: ["string", "null"] },
+          teamStatus: { type: "string" },
           leadSessionID: { type: "string" },
           dashboardUrl: { type: ["string", "null"] },
           playbookVersion: { type: ["number", "null"] },
@@ -74,6 +75,7 @@ export const EnsembleRpc = Rpc.define({
                 from: { type: "string" },
                 to: { type: ["string", "null"] },
                 preview: { type: "string" },
+                content: { type: "string" },
                 time: { type: "number" },
               },
               required: ["seq", "from", "to", "preview", "time"],

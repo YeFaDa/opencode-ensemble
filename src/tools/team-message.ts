@@ -1,7 +1,10 @@
 import type { ToolDeps } from "../types"
-import { resolveRecipientSession } from "../types"
-import { requireTeamMember } from "./shared"
-import { sendBoardMessage, markDelivered, hasReportedCompletion, suppressMessageWake } from "../messaging"
+import { resolveRecipientSession, findTeamBySession, findInactiveTeamMembership } from "../types"
+import { countBranchCommits } from "./shared"
+import type { CommitCountFn } from "./shared"
+import { syncWorktreeWithLead } from "./merge-helper"
+import type { SyncWorktreeFn } from "./merge-helper"
+import { sendBoardMessage, markDelivered, hasReportedCompletion, suppressMessageWake, isCourtesyReply, resetCompletionForWake } from "../messaging"
 import { parseModelId, getMemberModel } from "../member-model"
 import { wakeLeadIfPending } from "../wake"
 import { log } from "../log"
@@ -28,13 +31,34 @@ import { canCommunicate, getMemberParent } from "../family"
  */
 export async function executeTeamMessage(
   deps: ToolDeps,
-  args: { to: string; text?: string; approve?: boolean; reject?: string; force?: boolean; model?: string; immediate?: boolean; visibility?: "public" | "direct" },
+  args: { to: string; text?: string; approve?: boolean; reject?: string; force?: boolean; model?: string; immediate?: boolean; visibility?: "public" | "direct"; sync_worktree?: boolean },
   sessionId: string,
+  syncWorktree: SyncWorktreeFn = syncWorktreeWithLead,
+  commitCount: CommitCountFn = countBranchCommits,
 ): Promise<string> {
-  const teamInfo = requireTeamMember(deps, sessionId)
+  const activeTeam = findTeamBySession(deps.db, deps.registry, sessionId)
+  if (!activeTeam) {
+    const inactive = findInactiveTeamMembership(deps.db, sessionId)
+    if (inactive && inactive.role === "member") {
+      log(`team_message:late-discard member=${inactive.memberName ?? "unknown"} team=${inactive.teamName} teamStatus=${inactive.teamStatus} memberStatus=${inactive.memberStatus ?? "unknown"}`)
+      if (inactive.teamStatus === "archived") {
+        return `Team "${inactive.teamName}" has already been archived — late message discarded. You can stop now.`
+      }
+      return `Your session in team "${inactive.teamName}" is already ${inactive.memberStatus ?? "inactive"} — late message discarded. You can stop now.`
+    }
+    throw new Error("This session is not in a team.")
+  }
+  const teamInfo = activeTeam
 
   if (args.force && teamInfo.role !== "lead") {
     throw new Error("Only the lead can force-deliver a message to a completed teammate.")
+  }
+
+  if (args.sync_worktree && teamInfo.role !== "lead") {
+    throw new Error("Only the lead can use sync_worktree.")
+  }
+  if (args.sync_worktree && args.to === "lead") {
+    throw new Error("sync_worktree requires a teammate recipient, not 'lead'.")
   }
 
   if (args.visibility !== undefined && args.visibility !== "public" && args.visibility !== "direct") {
@@ -182,8 +206,9 @@ export async function executeTeamMessage(
       if (!targetRow || targetRow.status === "shutdown" || targetRow.status === "shutdown_requested" || targetRow.status === "error") {
         continue
       }
-      if (targetRow.reported_to_lead === 1 && args.immediate !== true) continue
-      if (targetRow.reported_to_lead === 1 && args.immediate === true) {
+      if (targetRow.reported_to_lead === 1) {
+        const allowWake = args.immediate === true || (teamInfo.role === "lead" && !isCourtesyReply(messageText))
+        if (!allowWake) continue
         const budget = checkPeerExchangeBudget(
           deps.db,
           teamInfo.teamId,
@@ -193,6 +218,9 @@ export async function executeTeamMessage(
           deps.config.peerMessageWindowMs,
         )
         if (!budget.allowed) continue
+        if (teamInfo.role === "lead") {
+          resetCompletionForWake(deps.db, teamInfo.teamId, target)
+        }
       }
       const targetSession = resolveRecipientSession(deps.db, deps.registry, teamInfo.teamId, target)
       if (!targetSession) continue
@@ -239,20 +267,85 @@ export async function executeTeamMessage(
   }
 
   const recipientRow = deps.db.query(
-    "SELECT status FROM team_member WHERE team_id = ? AND name = ?",
-  ).get(teamInfo.teamId, args.to) as { status: string } | null
+    "SELECT status, worktree_dir, worktree_branch, last_merged_commit FROM team_member WHERE team_id = ? AND name = ?",
+  ).get(teamInfo.teamId, args.to) as {
+    status: string
+    worktree_dir: string | null
+    worktree_branch: string | null
+    last_merged_commit: string | null
+  } | null
   const recipientStatus = recipientRow?.status ?? "ready"
 
+  // Terminal or shutting-down teammates are never woken.
+  if (recipientStatus === "shutdown" || recipientStatus === "shutdown_requested" || recipientStatus === "error") {
+    fanOutMentions()
+    return `Message stored for ${args.to} (teammate is ${recipientStatus} — message will not wake them).`
+  }
+
+  let syncSuffix = ""
+  let syncPrefix = ""
+  if (args.sync_worktree === true) {
+    if (!recipientRow?.worktree_dir || !recipientRow?.worktree_branch) {
+      syncSuffix = " (sync_worktree skipped: no git worktree for this teammate)"
+    } else if (recipientRow.status === "busy") {
+      throw new Error(`Cannot sync ${args.to}'s worktree while they are busy. Wait until they are ready (idle), then retry with sync_worktree: true.`)
+    } else {
+      const unmerged = await commitCount(
+        recipientRow.worktree_branch,
+        deps.directory,
+        recipientRow.last_merged_commit ?? undefined,
+      )
+      if (unmerged > 0) {
+        throw new Error(`Cannot sync ${args.to}'s worktree while they have ${unmerged} unmerged commit(s). Run team_merge({ member: "${args.to}" }) first, then retry with sync_worktree: true.`)
+      }
+      const syncResult = await syncWorktree(recipientRow.worktree_dir, deps.directory)
+      if (!syncResult.ok) {
+        if (syncResult.status === "dirty_worktree") {
+          throw new Error(`Cannot sync ${args.to}'s worktree — it has uncommitted changes. Ask ${args.to} to commit first, then retry with sync_worktree: true.`)
+        }
+        throw new Error(`Cannot sync ${args.to}'s worktree with lead HEAD: ${syncResult.error ?? syncResult.status}`)
+      }
+      if (syncResult.status === "synced" && syncResult.newHead) {
+        deps.db.run(
+          "UPDATE team_member SET last_merged_commit = ?, time_updated = ? WHERE team_id = ? AND name = ?",
+          [syncResult.newHead, Date.now(), teamInfo.teamId, args.to],
+        )
+        syncPrefix = `[Worktree synced to lead HEAD ${syncResult.leadHead?.slice(0, 7) ?? ""}] `
+        syncSuffix = ` Worktree synced to lead HEAD (${syncResult.leadHead?.slice(0, 7) ?? "HEAD"}).`
+      } else {
+        syncSuffix = " Worktree already up to date with lead HEAD."
+      }
+      if (syncResult.leadDirty) {
+        syncSuffix += ` Warning: lead still has uncommitted local changes not in HEAD — commit them on lead first if ${args.to} needs them.`
+      }
+    }
+  }
+
   // Guard: skip promptAsync delivery to teammates who have already reported completion (issue #3),
-  // unless the lead forces it OR a peer sends an immediate steer within the peer-exchange budget.
-  if (hasReportedCompletion(deps.db, teamInfo.teamId, args.to) && !args.force) {
-    if (
-      args.immediate === true &&
-      swarmEnabled &&
-      recipientStatus !== "shutdown" &&
-      recipientStatus !== "shutdown_requested" &&
-      recipientStatus !== "error"
-    ) {
+  // unless:
+  //   - the lead passes `force: true`, OR
+  //   - the lead sends a substantive follow-up (non-courtesy) within the re-wake budget, OR
+  //   - a peer sends an immediate steer within the peer-exchange budget.
+  const wasCompleted = hasReportedCompletion(deps.db, teamInfo.teamId, args.to)
+  if (wasCompleted && !args.force) {
+    if (teamInfo.role === "lead") {
+      if (isCourtesyReply(messageText)) {
+        fanOutMentions()
+        return `Message stored for ${args.to} (teammate has completed their task — courtesy message will not wake them). Pass force:true to re-activate them.`
+      }
+      const budget = checkPeerExchangeBudget(
+        deps.db,
+        teamInfo.teamId,
+        senderName,
+        args.to,
+        deps.config.peerMessageLimit,
+        deps.config.peerMessageWindowMs,
+      )
+      if (!budget.allowed) {
+        fanOutMentions()
+        return `Message stored for ${args.to} (re-wake rate limit reached — pass force:true as lead to override).`
+      }
+    } else if (args.immediate === true && swarmEnabled) {
       const budget = checkPeerExchangeBudget(
         deps.db,
         teamInfo.teamId,
@@ -271,9 +364,13 @@ export async function executeTeamMessage(
     }
   }
 
+  if (wasCompleted && teamInfo.role === "lead") {
+    resetCompletionForWake(deps.db, teamInfo.teamId, args.to)
+  }
+
   // For member-to-member messages, fire-and-forget delivery is safe.
   // Deliver on the recipient's configured model, if any (#26).
-  let deliveryText = `[Team message from ${senderName}]: ${messageText}`
+  let deliveryText = `[Team message from ${senderName}]: ${syncPrefix}${messageText}`
   if (swarmEnabled) {
     const delta = getBoardDelta(deps.db, teamInfo.teamId, args.to, { excludeIds: [msgId] })
     const deltaText = formatBoardDelta(delta)
@@ -298,5 +395,5 @@ export async function executeTeamMessage(
   })
 
   fanOutMentions()
-  return `Message sent to ${args.to}.`
+  return `Message sent to ${args.to}.${syncSuffix}`
 }

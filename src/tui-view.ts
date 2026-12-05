@@ -17,6 +17,7 @@ export interface SidebarBoardEntry {
   from: string
   to: string | null
   preview: string
+  content?: string
   time: number
 }
 
@@ -118,12 +119,71 @@ export function orderMembersHierarchy<T extends { name: string; parentMember?: s
   return ordered
 }
 
+/** Default number of Swarm Board lines visible at once in the TUI sidebar. */
+export const BOARD_WINDOW_SIZE = 8
+
+/** Viewport slice for the scrollable Swarm Board. */
+export interface BoardWindow<T> {
+  items: T[]
+  startIndex: number
+  endIndex: number
+  offset: number
+  maxOffset: number
+  canScrollUp: boolean
+  canScrollDown: boolean
+}
+
+/** Clamp a board scroll offset into `[0, max(0, total - windowSize)]`. */
+export function clampBoardScrollOffset(total: number, windowSize: number, offset: number): number {
+  const maxOffset = Math.max(0, total - Math.max(1, windowSize))
+  if (!Number.isFinite(offset)) return maxOffset
+  return Math.max(0, Math.min(maxOffset, Math.trunc(offset)))
+}
+
+/** Slice a visible window from `entries` for scrollable Swarm Board rendering. */
+export function sliceBoardWindow<T>(
+  entries: readonly T[],
+  windowSize: number,
+  offset: number,
+  pinnedToBottom: boolean,
+): BoardWindow<T> {
+  const size = Math.max(1, windowSize)
+  const maxOffset = Math.max(0, entries.length - size)
+  const effectiveOffset = pinnedToBottom ? maxOffset : clampBoardScrollOffset(entries.length, size, offset)
+  const endIndex = Math.min(entries.length, effectiveOffset + size)
+  return {
+    items: entries.slice(effectiveOffset, endIndex),
+    startIndex: effectiveOffset,
+    endIndex,
+    offset: effectiveOffset,
+    maxOffset,
+    canScrollUp: effectiveOffset > 0,
+    canScrollDown: effectiveOffset < maxOffset,
+  }
+}
+
 /** Format a single Swarm Board entry for compact sidebar display. */
 export function formatBoardLine(entry: SidebarBoardEntry, maxWidth?: number): string {
   const target = entry.to ?? "all"
   const full = `#${entry.seq} ${entry.from}→${target}: ${entry.preview}`
   if (!maxWidth || maxWidth <= 1) return full
   return truncateDisplayWidth(full, maxWidth)
+}
+
+/** Format a Swarm Board entry with its full untruncated text for multi-line wrapped display. */
+export function formatBoardEntryText(entry: SidebarBoardEntry): string {
+  const target = entry.to ?? "all"
+  const body = (entry.content ?? entry.preview).trim()
+  return `#${entry.seq} ${entry.from}→${target}: ${body}`
+}
+
+/** Format a millisecond timestamp as `HH:MM:SS` (24-hour). */
+export function formatBoardTime(ts: number): string {
+  const d = new Date(ts)
+  const hh = String(d.getHours()).padStart(2, "0")
+  const mm = String(d.getMinutes()).padStart(2, "0")
+  const ss = String(d.getSeconds()).padStart(2, "0")
+  return `${hh}:${mm}:${ss}`
 }
 
 /** Rendered sidebar model: counts plus one line per member. */

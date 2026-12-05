@@ -13,6 +13,7 @@ import tui from "../src/tui"
 type TuiContext = Parameters<typeof tui.setup>[0]
 type TeamContextData = {
   team: string | null
+  teamStatus?: "active" | "archived"
   leadSessionID?: string
   dashboardUrl?: string | null
   playbookVersion?: number | null
@@ -27,7 +28,7 @@ type TeamContextData = {
     nudged?: boolean
   }>
   tasks: { pending: number; done: number }
-  board?: Array<{ seq: number; from: string; to: string | null; preview: string; time: number }>
+  board?: Array<{ seq: number; from: string; to: string | null; preview: string; content?: string; time: number }>
 }
 type SlotPanel = { sessionID: string }
 type SlotClaim = {
@@ -155,7 +156,7 @@ function createHarness(readContext: ContextReader) {
       return root
     },
     renderLatest: async (sessionID = "lead-session", width = 80) => {
-      const registration = registrations.at(-1)
+      const registration = registrations.filter((r) => r.claim.append === "sidebar.content").at(-1)
       if (!registration) throw new Error("No sidebar registration is available")
       const root = await testRender(
         () => registration.claim.render({ sessionID }),
@@ -472,5 +473,163 @@ describe("tui companion (issue #36)", () => {
     expect(harness.unsubscribedEvents).toContain("board")
     expect(harness.unsubscribedEvents).toContain("state")
     expect(harness.unsubscribedEvents).toContain("view")
+  })
+
+  test("scrolls through all board messages, wraps full text, opens board panel, and navigates into any agent directly via router", async () => {
+    const navigated: string[] = []
+    const openedPanels: string[] = []
+    const board = Array.from({ length: 12 }, (_, idx) => ({
+      seq: idx + 1,
+      from: idx % 2 === 0 ? "lead" : "dev",
+      to: idx % 2 === 0 ? "dev" : "lead",
+      preview: `msg-${idx + 1}`,
+      content: idx === 11
+        ? "msg-12 full multi-line board content that should wrap cleanly without truncation"
+        : `msg-${idx + 1}`,
+      time: 1000 + idx,
+    }))
+
+    const registrations: Registration[] = []
+    const renderer = {
+      on: () => {},
+      off: () => {},
+    }
+    const context = {
+      client: {
+        rpc: () => ({
+          teamContext: async () => ({
+            team: "alpha",
+            teamStatus: "archived" as const,
+            leadSessionID: "lead-session",
+            members: [
+              { name: "dev", status: "shutdown", sessionID: "ses-dev" },
+              { name: "qa", status: "error", sessionID: "ses-qa" },
+            ],
+            tasks: { pending: 0, done: 2 },
+            board,
+          }),
+          events: { on: () => () => {} },
+        }),
+      },
+      location: { directory: "/project" },
+      data: { location: { default: () => ({ directory: "/project" }) } },
+      theme: {
+        text: {
+          base: RGBA.fromHex("#ffffff"),
+          muted: RGBA.fromHex("#888888"),
+          feedback: {
+            info: { base: RGBA.fromHex("#60a5fa") },
+            success: { base: RGBA.fromHex("#44bb66") },
+            warning: { base: RGBA.fromHex("#ffaa33") },
+            error: { base: RGBA.fromHex("#ee4444") },
+          },
+        },
+      },
+      ui: {
+        // Even when tabs.enabled() & tabs.focus() both return true, navigateToSession MUST call router.navigate!
+        tabs: {
+          enabled: () => true,
+          focus: () => true,
+        },
+        panel: {
+          open: (name: string) => {
+            openedPanels.push(name)
+            return true
+          },
+        },
+        router: {
+          navigate: async (route: { sessionID: string }) => {
+            navigated.push(route.sessionID)
+          },
+        },
+        slot: (claim: SlotClaim) => {
+          const registration = { claim, disposed: false }
+          registrations.push(registration)
+          return () => {
+            registration.disposed = true
+          }
+        },
+      },
+      renderer,
+    } as unknown as TuiContext
+
+    const latestSidebar = () => registrations.filter((r) => r.claim.append === "sidebar.content").at(-1)!
+    const boardPanelSlot = () => registrations.find((r) => r.claim.append === "session.panel")!
+
+    const dispose = tui.setup(context) as () => void
+    let root: RendererSetup | undefined
+    try {
+      const first = await testRender(() => latestSidebar().claim.render({ sessionID: "ses-dev" }), { width: 45, height: 30 })
+      await nextTurn()
+      first.renderer.destroy()
+
+      root = await testRender(() => latestSidebar().claim.render({ sessionID: "ses-dev" }), { width: 45, height: 30 })
+      await root.flush()
+      const frame = root.captureCharFrame()
+      expect(frame).toContain("(archived)")
+      expect(frame).toContain("← lead")
+      expect(frame).toContain("Board (5-12/12)")
+      expect(frame).toContain("[full]")
+      // Sidebar stays compact single-line; full content is shown in SwarmBoardPanel
+      expect(frame).toContain("#12 dev→lead: msg-12")
+      expect(frame).not.toContain("without truncation")
+      expect(frame).not.toContain("#1 lead→dev: msg-1")
+
+      // Click `[full]` -> opens `board` panel
+      const lines = frame.split("\n")
+      const boardHeaderRow = lines.findIndex((l) => l.includes("Board (5-12/12)"))
+      const fullCol = lines[boardHeaderRow]!.indexOf("[full]")
+      expect(fullCol).toBeGreaterThanOrEqual(0)
+      await root.mockMouse.click(fullCol + 1, boardHeaderRow)
+      expect(openedPanels).toContain("board")
+
+      // Click `▲` to scroll up
+      const upCol = lines[boardHeaderRow]!.indexOf("▲")
+      expect(upCol).toBeGreaterThanOrEqual(0)
+      await root.mockMouse.click(upCol, boardHeaderRow)
+      await root.flush()
+
+      root.renderer.destroy()
+      root = await testRender(() => latestSidebar().claim.render({ sessionID: "ses-dev" }), { width: 45, height: 30 })
+      await root.flush()
+      const scrolledFrame = root.captureCharFrame()
+      expect(scrolledFrame).toContain("Board (4-11/12)")
+      expect(scrolledFrame).toContain("#4 dev→lead: msg-4")
+
+      // Click `qa` (error status) row -> calls router.navigate directly (never trapped by tabs.focus)
+      const qaRow = scrolledFrame.split("\n").findIndex((l) => l.includes("qa"))
+      expect(qaRow).toBeGreaterThanOrEqual(0)
+      await root.mockMouse.click(2, qaRow)
+      expect(navigated).toContain("ses-qa")
+
+      // Click `← lead` -> navigates to lead-session
+      const leadRow = scrolledFrame.split("\n").findIndex((l) => l.includes("← lead"))
+      expect(leadRow).toBeGreaterThanOrEqual(0)
+      await root.mockMouse.click(2, leadRow)
+      expect(navigated).toContain("lead-session")
+
+      // Mouse wheel scroll down on Board returns to bottom (5-12/12)
+      await root.mockMouse.scroll(5, boardHeaderRow + 1, "down")
+      await root.flush()
+      root.renderer.destroy()
+      root = await testRender(() => latestSidebar().claim.render({ sessionID: "ses-dev" }), { width: 45, height: 30 })
+      await root.flush()
+      expect(root.captureCharFrame()).toContain("Board (5-12/12)")
+
+      // Render full SwarmBoardPanel in `session.panel` slot
+      root.renderer.destroy()
+      root = await testRender(
+        () => (boardPanelSlot().claim.render as (p: unknown) => JSX.Element)({ name: "board", sessionID: "ses-dev" }),
+        { width: 80, height: 24 },
+      )
+      await root.flush()
+      const panelFrame = root.captureCharFrame()
+      expect(panelFrame).toContain("Swarm Board — alpha (archived) (12)")
+      expect(panelFrame.replace(/[█▄▀\s]+/g, " ")).toContain("msg-12 full multi-line board content that should wrap cleanly without truncation")
+    } finally {
+      root?.renderer.destroy()
+      dispose()
+      expect(boardPanelSlot().disposed).toBe(true)
+    }
   })
 })
