@@ -17,6 +17,7 @@ import { sendBoardMessage, broadcastBoardMessage, markDelivered } from "./messag
 import { extractMentions, makeBoardPreview } from "./board"
 import { wakeLeadIfPending } from "./wake"
 import { getActivePlaybook, listPlaybookVersions, rollbackPlaybook } from "./playbook"
+import { exportTeamJsonl, exportTeamMarkdown } from "./export"
 
 /** Assemble the full dashboard HTML from parts. */
 const DASHBOARD_HTML = DASHBOARD_HEAD + "\n<script>" + DASHBOARD_JS_CORE + DASHBOARD_JS_GRAPH_LAYOUT + DASHBOARD_JS_RENDER + DASHBOARD_JS_GRAPH + DASHBOARD_JS_EVENTS + "<\/script>\n</body></html>"
@@ -538,6 +539,42 @@ function handleDashboardRequest(
     }).catch((err) => {
       sendJsonStatus(res, 400, { error: err instanceof Error ? err.message : "Invalid request" })
     })
+    return
+  }
+
+  const exportMatch = url.pathname.match(/^\/api\/teams\/([^/]+)\/export$/)
+  if (exportMatch && req.method === "GET") {
+    const idOrName = decodeURIComponent(exportMatch[1]!)
+    const format = (url.searchParams.get("format") ?? "md").toLowerCase()
+    if (format !== "md" && format !== "jsonl") {
+      sendJsonStatus(res, 400, { error: "Unsupported format — expected 'md' or 'jsonl'" })
+      return
+    }
+    if (format === "jsonl") {
+      const exported = exportTeamJsonl(db, idOrName)
+      if (!exported) {
+        sendJsonStatus(res, 404, { error: "Team not found" })
+        return
+      }
+      const safeName = exported.teamName.replace(/[^a-z0-9-_]/gi, "-")
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Content-Disposition": `attachment; filename="${safeName}.jsonl"`,
+      })
+      res.end(exported.jsonl)
+      return
+    }
+    const exported = exportTeamMarkdown(db, idOrName)
+    if (!exported) {
+      sendJsonStatus(res, 404, { error: "Team not found" })
+      return
+    }
+    const safeName = exported.teamName.replace(/[^a-z0-9-_]/gi, "-")
+    res.writeHead(200, {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${safeName}.md"`,
+    })
+    res.end(exported.markdown)
     return
   }
 

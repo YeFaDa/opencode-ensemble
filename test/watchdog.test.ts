@@ -460,4 +460,47 @@ describe("Watchdog.checkStalled — last_nudged_at, deferred markReported, compl
     expect(nudges).toHaveLength(0)
     expect(logCalls.some(m => m.includes("alice"))).toBe(true)
   })
+
+  test("checkStepBudget steers teammate, notifies lead once, and respects resetStepCount", async () => {
+    insertMember(deps.db, "t1", "hunter", "sess-h", "busy", "running")
+    pt.recordStep("sess-h", 500)
+    pt.recordStep("sess-h", 600)
+    expect(pt.getStepCount("sess-h")).toBe(2)
+    expect(pt.isOverStepBudget("sess-h", 3)).toBe(false)
+
+    pt.recordStep("sess-h", 700)
+    expect(pt.getStepCount("sess-h")).toBe(3)
+    expect(pt.isOverStepBudget("sess-h", 3)).toBe(true)
+    expect(pt.isOverStepBudget("sess-h", 0)).toBe(false)
+
+    const watchdog = new Watchdog({
+      db: deps.db,
+      client: deps.client,
+      registry: deps.registry,
+      ttlMs: 0,
+      progressTracker: pt,
+      maxStepsPerMember: 3,
+    })
+
+    await watchdog.check()
+    const steerCalls = deps.client.calls.filter(
+      (c) => c.method === "session.promptAsync" && (c.args[0] as { sessionID?: string }).sessionID === "sess-h",
+    )
+    expect(steerCalls).toHaveLength(1)
+    expect((steerCalls[0]!.args[0] as { delivery?: string }).delivery).toBe("steer")
+    expect((steerCalls[0]!.args[0] as { parts: Array<{ text: string }> }).parts[0]!.text).toContain("Step budget reached")
+
+    const leadMsg = deps.db.query("SELECT content FROM team_message WHERE team_id = 't1' AND to_name = 'lead'").get() as { content: string } | null
+    expect(leadMsg?.content).toContain("step budget")
+
+    // Second check does not spam
+    deps.client.calls.length = 0
+    await watchdog.check()
+    expect(deps.client.calls.filter((c) => c.method === "session.promptAsync")).toHaveLength(0)
+
+    // Resetting step count for a new round clears count and budget flag
+    pt.resetStepCount("sess-h")
+    expect(pt.getStepCount("sess-h")).toBe(0)
+    expect(pt.isBudgetReported("sess-h")).toBe(false)
+  })
 })

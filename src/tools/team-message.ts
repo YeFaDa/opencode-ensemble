@@ -366,6 +366,7 @@ export async function executeTeamMessage(
 
   if (wasCompleted && teamInfo.role === "lead") {
     resetCompletionForWake(deps.db, teamInfo.teamId, args.to)
+    deps.progressTracker.resetStepCount(recipientSessionId)
   }
 
   // For member-to-member messages, fire-and-forget delivery is safe.

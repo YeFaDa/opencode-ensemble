@@ -796,5 +796,33 @@ describe("dashboard", () => {
       expect(rbBody.playbook.version).toBe(1)
       expect(rbBody.playbook.active).toBe(true)
     })
+
+    test("GET /api/teams/:id/export exports Markdown and JSONL traces, returning 404 for unknown team", async () => {
+      insertTeam(db, "t1", "alpha", "lead-sess")
+      insertMember(db, "t1", "hunter", "sess-h", "ready", "idle")
+      insertTask(db, "t1", "tk1", "Check auth", "completed", "high", "hunter")
+      db.run(
+        `INSERT INTO team_message (id, team_id, seq, from_name, to_name, content, visibility, delivered, time_created)
+         VALUES ('m1', 't1', 1, 'hunter', 'lead', '<task-result><status>completed</status><verdict>confirmed</verdict><summary>Auth bypass</summary><details>Confirmed PoC</details><evidence>auth.ts:10</evidence></task-result>', 'public', 1, 1000)`,
+      )
+      server = await startDashboard(db, port)
+
+      const mdRes = await fetch(`http://localhost:${port}/api/teams/alpha/export?format=md`)
+      expect(mdRes.status).toBe(200)
+      expect(mdRes.headers.get("content-type")).toContain("text/markdown")
+      const mdText = await mdRes.text()
+      expect(mdText).toContain("[CONFIRMED] Auth bypass")
+      expect(mdText).toContain("auth.ts:10")
+
+      const jsonlRes = await fetch(`http://localhost:${port}/api/teams/t1/export?format=jsonl`)
+      expect(jsonlRes.status).toBe(200)
+      expect(jsonlRes.headers.get("content-type")).toContain("application/x-ndjson")
+      const jsonlLines = (await jsonlRes.text()).trim().split("\n").map((l) => JSON.parse(l) as { type: string })
+      expect(jsonlLines.some((l) => l.type === "team")).toBe(true)
+      expect(jsonlLines.some((l) => l.type === "message")).toBe(true)
+
+      const missingRes = await fetch(`http://localhost:${port}/api/teams/nope/export?format=md`)
+      expect(missingRes.status).toBe(404)
+    })
   })
 })

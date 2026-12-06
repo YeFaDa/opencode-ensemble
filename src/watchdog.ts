@@ -31,6 +31,8 @@ interface WatchdogOpts {
   peerMessageLimit?: number
   /** Time window for peer message rate limiting in ms. */
   peerMessageWindowMs?: number
+  /** Optional cumulative step budget per member per round. 0 disables. */
+  maxStepsPerMember?: number
 }
 
 /**
@@ -50,6 +52,7 @@ export class Watchdog {
   private readonly cwd?: string
   private readonly peerMessageLimit: number
   private readonly peerMessageWindowMs: number
+  private readonly maxStepsPerMember: number
   private timer: ReturnType<typeof setInterval> | undefined
 
   constructor(opts: WatchdogOpts) {
@@ -65,6 +68,7 @@ export class Watchdog {
     this.cwd = opts.cwd
     this.peerMessageLimit = opts.peerMessageLimit ?? 0
     this.peerMessageWindowMs = opts.peerMessageWindowMs ?? 300_000
+    this.maxStepsPerMember = opts.maxStepsPerMember ?? 0
   }
 
   private static STALE_THRESHOLD_MS = Number(process.env.STALE_WORKTREE_THRESHOLD_MS) || 300_000
@@ -236,11 +240,64 @@ export class Watchdog {
     }
   }
 
+  /** Check for busy members that reached their per-round step budget and steer/escalate once. */
+  async checkStepBudget(): Promise<void> {
+    if (!this.progressTracker || this.maxStepsPerMember <= 0) return
+
+    const busy = this.db.query(
+      `SELECT tm.team_id, tm.name, tm.session_id
+       FROM team_member tm
+       JOIN team t ON tm.team_id = t.id
+       WHERE t.status = 'active' AND tm.status = 'busy'`,
+    ).all() as Array<{ team_id: string; name: string; session_id: string }>
+
+    for (const member of busy) {
+      if (this.progressTracker.isBudgetReported(member.session_id)) continue
+      if (!this.progressTracker.isOverStepBudget(member.session_id, this.maxStepsPerMember)) continue
+      if (hasReportedCompletion(this.db, member.team_id, member.name)) continue
+
+      const steps = this.progressTracker.getStepCount(member.session_id)
+      this.progressTracker.markBudgetReported(member.session_id)
+
+      const memberModel = getMemberModel(this.db, member.team_id, member.name)
+      this.client.session.promptAsync({
+        sessionID: member.session_id,
+        parts: [{
+          type: "text",
+          text: `[System]: Step budget reached (${steps}/${this.maxStepsPerMember} steps). Stop exploring, summarize what you verified or ruled out so far, and report to the lead via team_message.`,
+        }],
+        delivery: "steer",
+        ...(memberModel ? { model: memberModel } : {}),
+      }).catch((err) => {
+        log(`watchdog:budget:steer-failed member=${member.name} team=${member.team_id} err=${err instanceof Error ? err.message : String(err)}`)
+      })
+
+      notifyLead(
+        this.client,
+        this.db,
+        member.team_id,
+        `Teammate "${member.name}" reached step budget (${steps}/${this.maxStepsPerMember} steps). Review their progress via team_message or stop them with team_shutdown.`,
+      )
+
+      try {
+        await this.client.tui.showToast({
+          title: "Team",
+          message: `${member.name} reached step budget (${steps}/${this.maxStepsPerMember})`,
+          variant: "warning",
+          duration: 5000,
+        })
+      } catch { /* TUI may not be available */ }
+
+      log(`watchdog:budget:reached member=${member.name} steps=${steps} limit=${this.maxStepsPerMember}`)
+    }
+  }
+
   /** Run a single check for stale busy members. */
   async check(): Promise<void> {
     await this.cleanupStaleWorktrees()
     await this.checkStalled()
     await this.checkChatty()
+    await this.checkStepBudget()
     if (this.ttlMs === 0) return
 
     const cutoff = Date.now() - this.ttlMs

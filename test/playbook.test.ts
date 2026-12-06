@@ -95,4 +95,19 @@ describe("Continual Swarm Playbook (src/playbook.ts)", () => {
     const prompt = buildLeadSystemPrompt(deps.db, "t2", deps.config)
     expect(prompt).toContain("Project Playbook (v1):")
   })
+
+  test("extractTrajectoryLessons prioritizes confirmed and refuted verdicts", () => {
+    insertMember(db, "t1", "hunter", "sess-h", "ready", "idle")
+    insertMember(db, "t1", "refuter", "sess-r", "ready", "idle")
+    db.run(
+      "INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created) VALUES ('m1', 't1', 'refuter', 'lead', '<task-result><status>completed</status><verdict>confirmed</verdict><summary>SSRF in /api/fetch</summary><details>ok</details><evidence>src/fetch.ts:18</evidence></task-result>', 1, 10)",
+    )
+    db.run(
+      "INSERT INTO team_message (id, team_id, from_name, to_name, content, delivered, time_created) VALUES ('m2', 't1', 'refuter', 'lead', '<task-result><status>completed</status><verdict>refuted</verdict><summary>SQLi in /api/users</summary><details>parameterized</details></task-result>', 1, 20)",
+    )
+
+    const result = extractTrajectoryLessons(db, "t1")
+    expect(result.lessons.some((l) => l.includes("Confirmed: SSRF in /api/fetch"))).toBe(true)
+    expect(result.lessons.some((l) => l.includes("Refuted (false positive): SQLi in /api/users"))).toBe(true)
+  })
 })

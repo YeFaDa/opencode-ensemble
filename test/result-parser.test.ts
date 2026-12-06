@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test"
-import { parseTaskResult } from "../src/result-parser"
+import { parseTaskResult, formatTaskResult } from "../src/result-parser"
 
 describe("parseTaskResult", () => {
   test("parses valid task-result with all fields", () => {
@@ -101,5 +101,40 @@ That's all.`
     const result = parseTaskResult(content)
     expect(result).not.toBeNull()
     expect(result!.status).toBe("failed")
+  })
+
+  test("parses optional verdict (case-insensitive) and evidence tags", () => {
+    const content = `<task-result>
+<status>completed</status>
+<verdict>Confirmed</verdict>
+<summary>JWT signature bypass on /api/admin</summary>
+<details>alg=none accepted when secret is empty</details>
+<evidence>src/auth.ts:42 -> verifyToken skips alg check</evidence>
+</task-result>`
+    const result = parseTaskResult(content)
+    expect(result).toEqual({
+      status: "completed",
+      summary: "JWT signature bypass on /api/admin",
+      details: "alg=none accepted when secret is empty",
+      branch: undefined,
+      verdict: "confirmed",
+      evidence: "src/auth.ts:42 -> verifyToken skips alg check",
+    })
+
+    const formatted = formatTaskResult("refuter", result!)
+    expect(formatted).toContain("  Verdict: confirmed")
+    expect(formatted).toContain("  Evidence: src/auth.ts:42 -> verifyToken skips alg check")
+  })
+
+  test("ignores invalid verdict values without breaking parse", () => {
+    const content = `<task-result>
+<status>completed</status>
+<verdict>maybe</verdict>
+<summary>Checked endpoint</summary>
+<details>Needs more info</details>
+</task-result>`
+    const result = parseTaskResult(content)
+    expect(result?.verdict).toBeUndefined()
+    expect(result?.summary).toBe("Checked endpoint")
   })
 })

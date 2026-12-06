@@ -133,9 +133,19 @@ export function extractTrajectoryLessons(
     .all(teamId) as Array<{ content: string }>
   let takeaways = 0
   for (const msg of msgs) {
-    if (takeaways >= 2) break
+    if (takeaways >= 3) break
     const parsed = parseTaskResult(msg.content)
-    if (parsed && parsed.status === "completed" && parsed.summary.trim()) {
+    if (!parsed || !parsed.summary.trim()) continue
+    if (parsed.verdict === "confirmed") {
+      pushLesson(`Confirmed: ${parsed.summary}`)
+      takeaways++
+    } else if (parsed.verdict === "refuted") {
+      pushLesson(`Refuted (false positive): ${parsed.summary}`)
+      takeaways++
+    } else if (parsed.verdict === "inconclusive") {
+      pushLesson(`Inconclusive: ${parsed.summary}`)
+      takeaways++
+    } else if (parsed.status === "completed") {
       pushLesson(`Outcome: ${parsed.summary}`)
       takeaways++
     }

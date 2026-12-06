@@ -67,7 +67,8 @@ Start with two or three teammates. Add more only when the work has more independ
 - **Nuclear-family helpers (`helper: true`)**: Top-level writable workers can spawn and shut down scoped helpers (`team_spawn({ ..., helper: true })`) whose messages stay private to their parent worker and sibling helpers.
 - **Persistent Swarm Members & Checkpoint Merge**: Teammates sleep at zero cost (`ready`) after reporting completion; `team_merge` supports incremental checkpoint merges on `ready` members without shutting them down, substantive lead `team_message` follow-ups wake them directly for Round 2+, and `sync_worktree: true` on `team_message` refreshes a `ready` teammate's clean worktree to lead's latest committed `HEAD`. Reserve `team_shutdown` for permanent retirement and `team_cleanup` for end-of-mission teardown.
 - **Name & Directory Rules**: `team_create` `name` and optional `project_name` must be lowercase alphanumeric with hyphens only (1-64 chars, e.g. `team-smoke`). Non-git directories require `worktree: false` on `team_spawn` (or `git init` first).
-- **Continual Playbook**: `team_cleanup` automatically distills trajectory lessons into versioned project playbook snapshots injected into future teams in the same project.
+- **Continual Playbook**: `team_cleanup` automatically distills trajectory lessons (including `<verdict>`/`<evidence>` findings) into versioned project playbook snapshots injected into future teams in the same project.
+- **Verification Verdicts, Step-Budget Guard & Audit Export**: `<task-result>` supports optional `<verdict>confirmed|refuted|inconclusive</verdict>` and `<evidence>` tags for cross-model refutation workflows; configure `maxStepsPerMember` (`OPENCODE_ENSEMBLE_MAX_STEPS`) to steer/escalate runaway loops; export full Markdown audit reports or JSONL traces via `GET /api/teams/<id-or-name>/export?format=md|jsonl`.
 
 ## Load References As Needed
 

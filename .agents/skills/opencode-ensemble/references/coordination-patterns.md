@@ -74,3 +74,19 @@ Lead flow:
 3. Approve or reject the fixer's plan through `team_message`.
 4. Merge only after reading the task result and inspecting the diff.
 5. Run targeted verification before cleanup.
+
+## Pattern: Hunt, Refute, Verify (Authorized Security Research & Code Audit)
+
+Best for authorized vulnerability research, white-box security audits, and PoC verification where false positives are costly.
+
+Team:
+- `scout`: `explore`, `worktree: false`, maps entry points, trust boundaries, auth middleware, and data sinks.
+- `hunter-*`: `explore`, `worktree: false`, parallel hypothesis hunters split by vulnerability class (auth/authz, injection, SSRF, crypto/deserialization). Require exact `file:line` paths and preconditions.
+- `refuter`: `explore`, `worktree: false`, **different model family** from `hunter-*` when available. Adversarially tries to disprove each candidate via reachability, sanitizers, or framework guards, reporting `<verdict>confirmed|refuted|inconclusive</verdict>` and `<evidence>...</evidence>` inside `<task-result>`.
+- `verifier`: `build`, `worktree: true`, writes reproducible verification tests/PoCs in the authorized test environment for surviving candidates.
+
+Lead flow:
+1. Spawn `scout` first; build tasks with `depends_on` for hunters and refuter.
+2. Route hunter candidates to `refuter` (use a heterogeneous `model` on `refuter` to catch single-model hallucinations).
+3. Pass `sync_worktree: true` on `team_message` if `verifier` needs newly committed lead harness updates before writing PoCs.
+4. Before or after `team_cleanup`, export the full audit report or JSONL trace from the Dashboard (`GET /api/teams/<team>/export?format=md|jsonl`); `team_cleanup` also distills confirmed/refuted verdicts into the Project Playbook.

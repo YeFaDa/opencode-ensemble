@@ -148,4 +148,21 @@ describe("config", () => {
     const config = loadConfig(tmpDir)
     expect(config.timeoutMs).toBe(123)
   })
+
+  test("loads maxStepsPerMember from file and OPENCODE_ENSEMBLE_MAX_STEPS env var", () => {
+    expect(DEFAULT_CONFIG.maxStepsPerMember).toBe(0)
+    const configDir = path.join(tmpDir, ".opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(path.join(configDir, "ensemble.json"), JSON.stringify({ maxStepsPerMember: 25 }))
+    expect(loadConfig(tmpDir).maxStepsPerMember).toBe(25)
+
+    const prev = process.env.OPENCODE_ENSEMBLE_MAX_STEPS
+    process.env.OPENCODE_ENSEMBLE_MAX_STEPS = "12"
+    try {
+      expect(loadConfig(tmpDir).maxStepsPerMember).toBe(12)
+    } finally {
+      if (prev === undefined) delete process.env.OPENCODE_ENSEMBLE_MAX_STEPS
+      else process.env.OPENCODE_ENSEMBLE_MAX_STEPS = prev
+    }
+  })
 })

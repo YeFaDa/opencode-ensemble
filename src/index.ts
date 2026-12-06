@@ -182,6 +182,7 @@ const plugin: Plugin = async (input) => {
     cwd: input.directory,
     peerMessageLimit: config.peerMessageLimit,
     peerMessageWindowMs: config.peerMessageWindowMs,
+    maxStepsPerMember: config.maxStepsPerMember,
   })
   watchdog.start()
 

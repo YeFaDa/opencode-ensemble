@@ -10,12 +10,14 @@ export interface StepRecord {
  */
 export class ProgressTracker {
   private steps = new Map<string, StepRecord[]>()
+  private totalSteps = new Map<string, number>()
   private lastMessageAt = new Map<string, number>()
   private lastTaskAt = new Map<string, number>()
   private busySince = new Map<string, number>()
   private peerMessages = new Map<string, number[]>()
   private reported = new Set<string>()
   private chattyReported = new Set<string>()
+  private budgetReported = new Set<string>()
   private readonly maxSteps: number
 
   constructor(maxSteps = 10) {
@@ -28,6 +30,39 @@ export class ProgressTracker {
     records.push({ outputTokens, timestamp: Date.now() })
     if (records.length > this.maxSteps) records.shift()
     this.steps.set(sessionId, records)
+    this.totalSteps.set(sessionId, (this.totalSteps.get(sessionId) ?? 0) + 1)
+  }
+
+  /** Return cumulative recorded step count for a session in the current round. */
+  getStepCount(sessionId: string): number {
+    return this.totalSteps.get(sessionId) ?? 0
+  }
+
+  /** Reset cumulative step count and budget-reported state (e.g. on a new follow-up round). */
+  resetStepCount(sessionId: string): void {
+    this.totalSteps.delete(sessionId)
+    this.budgetReported.delete(sessionId)
+  }
+
+  /** Return true when `maxSteps > 0` and the session has reached or exceeded `maxSteps`. */
+  isOverStepBudget(sessionId: string, maxSteps: number): boolean {
+    if (maxSteps <= 0) return false
+    return this.getStepCount(sessionId) >= maxSteps
+  }
+
+  /** Mark this session as having hit its step budget (avoid duplicate alerts). */
+  markBudgetReported(sessionId: string): void {
+    this.budgetReported.add(sessionId)
+  }
+
+  /** Check whether step-budget alert was already sent for this session's current round. */
+  isBudgetReported(sessionId: string): boolean {
+    return this.budgetReported.has(sessionId)
+  }
+
+  /** Clear the step-budget reported flag without zeroing the step counter. */
+  clearBudgetReport(sessionId: string): void {
+    this.budgetReported.delete(sessionId)
   }
 
   /** Record a peer message (not to lead). Used for chatty detection. */
@@ -132,11 +167,13 @@ export class ProgressTracker {
   /** Remove all tracking for a session (on shutdown). */
   remove(sessionId: string): void {
     this.steps.delete(sessionId)
+    this.totalSteps.delete(sessionId)
     this.lastMessageAt.delete(sessionId)
     this.lastTaskAt.delete(sessionId)
     this.busySince.delete(sessionId)
     this.peerMessages.delete(sessionId)
     this.reported.delete(sessionId)
     this.chattyReported.delete(sessionId)
+    this.budgetReported.delete(sessionId)
   }
 }

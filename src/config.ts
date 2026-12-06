@@ -55,6 +55,8 @@ export interface EnsembleConfig {
   autoRefinePlaybook?: boolean
   /** Optional Bearer token for Dashboard / A2A mutation endpoints (POST /api/board, rollback). */
   dashboardToken?: string
+  /** Optional cumulative step budget per member per round before watchdog steer/escalation (0 disables). */
+  maxStepsPerMember?: number
 }
 
 /** Default configuration values. */
@@ -82,6 +84,7 @@ export const DEFAULT_CONFIG: Required<EnsembleConfig> = {
   allowWorkerHelpers: true,
   autoRefinePlaybook: true,
   dashboardToken: "",
+  maxStepsPerMember: 0,
 }
 
 /** Read a JSON config file, returning an empty object on missing/invalid. */
@@ -117,6 +120,9 @@ function readConfigFile(filePath: string): Partial<EnsembleConfig> {
     if (typeof raw.allowWorkerHelpers === "boolean") result.allowWorkerHelpers = raw.allowWorkerHelpers
     if (typeof raw.autoRefinePlaybook === "boolean") result.autoRefinePlaybook = raw.autoRefinePlaybook
     if (typeof raw.dashboardToken === "string") result.dashboardToken = raw.dashboardToken
+    if (typeof raw.maxStepsPerMember === "number" && Number.isInteger(raw.maxStepsPerMember) && raw.maxStepsPerMember >= 0) {
+      result.maxStepsPerMember = raw.maxStepsPerMember
+    }
     // Accept the issue #42 snake_case spellings as aliases; camelCase wins.
     const depthLimit = typeof raw.taskDepthLimit === "number" ? raw.taskDepthLimit : raw.depth_limit
     if (typeof depthLimit === "number" && Number.isInteger(depthLimit) && depthLimit >= 0) {
@@ -161,6 +167,12 @@ export function loadConfig(projectDir: string): Required<EnsembleConfig> {
 
   const dashboardToken = process.env.OPENCODE_ENSEMBLE_DASHBOARD_TOKEN
   if (dashboardToken !== undefined) merged.dashboardToken = dashboardToken
+
+  const maxSteps = process.env.OPENCODE_ENSEMBLE_MAX_STEPS
+  if (maxSteps !== undefined) {
+    const parsed = Number.parseInt(maxSteps, 10)
+    if (!Number.isNaN(parsed) && parsed >= 0) merged.maxStepsPerMember = parsed
+  }
 
   return merged
 }
