@@ -6,19 +6,21 @@ import type {
   TextNodeRenderable,
   TextRenderable,
 } from "@opentui/core"
-import { onCleanup, onMount } from "solid-js"
+import { createSignal, onCleanup, onMount } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
 import { spawn } from "node:child_process"
 import { EnsembleRpc } from "./rpc"
 import {
   BOARD_WINDOW_SIZE,
   clampBoardScrollOffset,
+  displayWidth,
   formatBoardLine,
   formatBoardTime,
   getLayoutWidth,
   isPrimaryLinkActivation,
   orderMembersHierarchy,
   sliceBoardWindow,
+  truncateDisplayWidth,
   type LayoutMeasureNode,
   type SidebarBoardEntry,
   type SidebarMember,
@@ -284,8 +286,8 @@ function TeamSidebar(props: {
             },
             {
               id: "ensemble.open-board",
-              title: "Ensemble: Open Swarm Board",
-              description: "Open the full scrollable Swarm Board panel",
+              title: "Ensemble: Toggle Swarm Board",
+              description: "Open or close the full scrollable Swarm Board panel",
               group: "Ensemble",
               palette: true,
               slash: { name: "team-board" },
@@ -568,27 +570,64 @@ function TeamSidebar(props: {
 
 /** Full-width scrollable Swarm Board panel rendered inside `session.panel`. */
 function SwarmBoardPanel(props: {
-  snapshot: SidebarSnapshot | undefined
+  getSnapshot: () => SidebarSnapshot | undefined
+  width?: number
+  presentation?: "panel" | "fullscreen"
   onClose: () => void
   onToggleFullscreen: () => void
   theme: SidebarTheme
 }) {
-  const ctxData = () => props.snapshot?.context
+  let fullscreenText: TextRenderable | undefined
+  let closeText: TextRenderable | undefined
+  const ctxData = () => props.getSnapshot()?.context
   const entries = () => ctxData()?.board ?? []
   const teamLabel = () => {
     const name = ctxData()?.team
     if (!name) return "No active team"
     return ctxData()?.teamStatus === "archived" ? `${name} (archived)` : name
   }
+  const toggleLabel = () => (props.presentation === "fullscreen" ? "[split]" : "[full]")
+  const closeLabel = "[close]"
+  const displayTitle = () => {
+    const fullTitle = `Swarm Board — ${teamLabel()} (${entries().length})`
+    const headerCols = Math.max(10, (props.width ?? 80) - 2)
+    const controlsCols = displayWidth(toggleLabel()) + 1 + displayWidth(closeLabel)
+    const maxTitleCols = Math.max(8, headerCols - controlsCols - 1)
+    return truncateDisplayWidth(fullTitle, maxTitleCols)
+  }
 
   return (
-    <box flexDirection="column" width="100%" flexGrow={1} paddingLeft={1} paddingRight={1}>
-      <box flexDirection="row" justifyContent="space-between" width="100%" alignItems="center">
-        <text fg={props.theme.text.base} attributes={TextAttributes.BOLD}>
-          Swarm Board — {teamLabel()} ({entries().length})
+    <box
+      flexDirection="column"
+      width="100%"
+      height="100%"
+      flexGrow={1}
+      minHeight={0}
+      minWidth={0}
+      paddingLeft={1}
+      paddingRight={1}
+    >
+      <box
+        flexDirection="row"
+        justifyContent="space-between"
+        width="100%"
+        height={1}
+        flexShrink={0}
+        alignItems="center"
+        minWidth={0}
+      >
+        <text
+          fg={props.theme.text.base}
+          attributes={TextAttributes.BOLD}
+          selectable={false}
+          wrapMode="none"
+          flexShrink={1}
+        >
+          {displayTitle()}
         </text>
-        <box flexDirection="row" alignItems="center">
+        <box flexDirection="row" alignItems="center" flexShrink={0}>
           <box
+            flexShrink={0}
             onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
               if (event.button === 0) event.stopPropagation?.()
             }}
@@ -598,13 +637,25 @@ function SwarmBoardPanel(props: {
                 props.onToggleFullscreen()
               }
             }}
+            onMouseOver={() => {
+              if (fullscreenText) fullscreenText.attributes = TextAttributes.UNDERLINE
+            }}
+            onMouseOut={() => {
+              if (fullscreenText) fullscreenText.attributes = TextAttributes.NONE
+            }}
           >
-            <text selectable={false} fg={props.theme.text.feedback.info.base}>
-              [fullscreen]
+            <text
+              ref={(node) => (fullscreenText = node as unknown as TextRenderable)}
+              selectable={false}
+              wrapMode="none"
+              fg={props.theme.text.feedback.info.base}
+            >
+              {toggleLabel()}
             </text>
           </box>
-          <text selectable={false} fg={props.theme.text.muted}> </text>
+          <text selectable={false} wrapMode="none" flexShrink={0} fg={props.theme.text.muted}> </text>
           <box
+            flexShrink={0}
             onMouseDown={(event: { button: number; stopPropagation?: () => void }) => {
               if (event.button === 0) event.stopPropagation?.()
             }}
@@ -614,14 +665,25 @@ function SwarmBoardPanel(props: {
                 props.onClose()
               }
             }}
+            onMouseOver={() => {
+              if (closeText) closeText.attributes = TextAttributes.UNDERLINE
+            }}
+            onMouseOut={() => {
+              if (closeText) closeText.attributes = TextAttributes.NONE
+            }}
           >
-            <text selectable={false} fg={props.theme.text.muted}>
-              [close]
+            <text
+              ref={(node) => (closeText = node as unknown as TextRenderable)}
+              selectable={false}
+              wrapMode="none"
+              fg={props.theme.text.muted}
+            >
+              {closeLabel}
             </text>
           </box>
         </box>
       </box>
-      <scrollbox scrollY stickyScroll stickyStart="bottom" flexGrow={1} width="100%">
+      <scrollbox scrollY stickyScroll stickyStart="bottom" flexGrow={1} minHeight={0} width="100%">
         {entries().length === 0 ? (
           <text fg={props.theme.text.muted}>No Swarm Board messages yet.</text>
         ) : (
@@ -655,6 +717,7 @@ export default Plugin.define({
     const location = (context as unknown as { location?: unknown; data: { location: { default(): unknown } } }).location
       ?? (context as unknown as { data: { location: { default(): unknown } } }).data.location.default()
     const snapshots = new Map<string, SidebarSnapshot>()
+    const [snapshotTick, setSnapshotTick] = createSignal(0)
     const barWidths = new Map<string, number>()
     const sidebarWidths = new Map<string, number>()
     const boardScroll = new Map<string, { offset: number; pinnedToBottom: boolean }>()
@@ -687,11 +750,29 @@ export default Plugin.define({
       }
     }
 
-    const openBoardPanel = (): void => {
+    const openBoardPanel = (presentation?: "panel" | "fullscreen"): void => {
       const panelApi = (context.ui as unknown as {
-        panel?: { open?: (name: string) => boolean }
+        panel?: { open?: (name: string, options?: { presentation?: "panel" | "fullscreen" }) => boolean }
       }).panel
-      panelApi?.open?.("board")
+      panelApi?.open?.("board", presentation ? { presentation } : undefined)
+    }
+
+    const closeBoardPanel = (): void => {
+      const panelApi = (context.ui as unknown as {
+        panel?: { close?: () => void }
+      }).panel
+      panelApi?.close?.()
+    }
+
+    const toggleBoardPanel = (): void => {
+      const panelApi = (context.ui as unknown as {
+        panel?: { current?: () => { name?: string } | undefined }
+      }).panel
+      if (panelApi?.current?.()?.name === "board") {
+        closeBoardPanel()
+        return
+      }
+      openBoardPanel()
     }
 
     const openAgentPicker = async (data: TeamContextData): Promise<void> => {
@@ -769,8 +850,12 @@ export default Plugin.define({
         snapshots.set(sessionID, snapshot)
       } finally {
         inFlight.delete(sessionID)
-        if (changed && activeSessionID === sessionID && !disposed) {
-          registerSidebar()
+        if (changed) {
+          setSnapshotTick((tick) => tick + 1)
+          if (activeSessionID === sessionID && !disposed) {
+            registerSidebar()
+            registerBoardPanel()
+          }
         }
         if (queuedRefresh.delete(sessionID)) void refreshSession(sessionID)
       }
@@ -800,7 +885,7 @@ export default Plugin.define({
               boardOffset={scrollState.offset}
               boardPinnedToBottom={scrollState.pinnedToBottom}
               onScrollBoard={(delta) => scrollBoard(sessionID, delta)}
-              onOpenBoardPanel={openBoardPanel}
+              onOpenBoardPanel={toggleBoardPanel}
               onBarWidthMeasured={(width, measuredSidebarWidth) => {
                 const prevBar = barWidths.get(sessionID) ?? 1
                 const prevSidebar = sidebarWidths.get(sessionID)
@@ -831,6 +916,8 @@ export default Plugin.define({
         render: (panel: {
           name?: string
           sessionID?: string
+          width?: number
+          presentation?: "panel" | "fullscreen"
           close?: () => void
           toggleFullscreen?: () => void
         }) => {
@@ -841,9 +928,20 @@ export default Plugin.define({
           }
           return (
             <SwarmBoardPanel
-              snapshot={snapshots.get(sessionID)}
-              onClose={() => panel.close?.()}
-              onToggleFullscreen={() => panel.toggleFullscreen?.()}
+              getSnapshot={() => {
+                snapshotTick()
+                return snapshots.get(sessionID)
+              }}
+              width={panel.width}
+              presentation={panel.presentation}
+              onClose={() => {
+                if (panel.close) panel.close()
+                else closeBoardPanel()
+              }}
+              onToggleFullscreen={() => {
+                if (panel.toggleFullscreen) panel.toggleFullscreen()
+                else openBoardPanel(panel.presentation === "fullscreen" ? "panel" : "fullscreen")
+              }}
               theme={context.theme as unknown as SidebarTheme}
             />
           )

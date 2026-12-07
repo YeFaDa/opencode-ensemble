@@ -300,4 +300,42 @@ describe("v2-setup (issue #36)", () => {
     const { rm } = await import("node:fs/promises")
     await rm(dbPath, { force: true })
   })
+
+  test("registers /swarm and /swarm-audit when ctx.command is provided", async () => {
+    const { ctx } = mockSetupCtx()
+    const commands = new Map<string, { name: string; description: string; execute: (input: never) => Promise<void> }>()
+    const prompts: Array<Record<string, unknown>> = []
+    ctx.command = {
+      transform: async (cb) => {
+        cb({
+          add(def) {
+            commands.set(def.name, def as never)
+          },
+        })
+        return { dispose: async () => undefined }
+      },
+    }
+    const session = ctx.session as unknown as {
+      prompt: (input: Record<string, unknown>) => Promise<unknown>
+    }
+    session.prompt = async (input) => {
+      prompts.push(input)
+      return { id: "msg_cmd" }
+    }
+
+    const handle = await setupEnsemble(ctx, { dbPath: ":memory:", dashboardPort: 0 })
+    expect(commands.has("swarm")).toBe(true)
+    expect(commands.has("swarm-audit")).toBe(true)
+
+    await commands.get("swarm")!.execute({
+      sessionID: "ses_lead_cmd",
+      prompt: { text: "parallelize integration tests" },
+      delivery: "queue",
+    } as never)
+
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]?.sessionID).toBe("ses_lead_cmd")
+    expect(prompts[0]?.text as string).toContain('<ensemble_swarm_command mode="general"')
+    await handle.dispose()
+  })
 })

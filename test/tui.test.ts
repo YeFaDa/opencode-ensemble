@@ -554,7 +554,7 @@ describe("tui companion (issue #36)", () => {
     } as unknown as TuiContext
 
     const latestSidebar = () => registrations.filter((r) => r.claim.append === "sidebar.content").at(-1)!
-    const boardPanelSlot = () => registrations.find((r) => r.claim.append === "session.panel")!
+    const latestBoardPanel = () => registrations.filter((r) => r.claim.append === "session.panel").at(-1)!
 
     const dispose = tui.setup(context) as () => void
     let root: RendererSetup | undefined
@@ -619,7 +619,7 @@ describe("tui companion (issue #36)", () => {
       // Render full SwarmBoardPanel in `session.panel` slot
       root.renderer.destroy()
       root = await testRender(
-        () => (boardPanelSlot().claim.render as (p: unknown) => JSX.Element)({ name: "board", sessionID: "ses-dev" }),
+        () => (latestBoardPanel().claim.render as (p: unknown) => JSX.Element)({ name: "board", sessionID: "ses-dev" }),
         { width: 80, height: 24 },
       )
       await root.flush()
@@ -629,7 +629,220 @@ describe("tui companion (issue #36)", () => {
     } finally {
       root?.renderer.destroy()
       dispose()
-      expect(boardPanelSlot().disposed).toBe(true)
+      expect(latestBoardPanel().disposed).toBe(true)
+    }
+  })
+
+  test("SwarmBoardPanel keeps [full]/[split] and [close] clickable at half width, updates live, and falls back to ui.panel", async () => {
+    const registrations: Registration[] = []
+    const eventHandlers = new Map<string, Array<() => void>>()
+    const openedPanels: Array<{ name: string; options?: unknown }> = []
+    let closePanelCalls = 0
+    let boardItems = Array.from({ length: 15 }, (_, idx) => ({
+      seq: idx + 1,
+      from: "hunter",
+      to: "lead",
+      preview: `Finding ${idx + 1}`,
+      content: `Long message body for finding ${idx + 1} with lots of text that wraps across multiple lines in the panel`,
+      time: 1_700_000_000_000 + idx * 1000,
+    }))
+
+    const renderer = {
+      on: () => {},
+      off: () => {},
+    }
+
+    const context = {
+      client: {
+        rpc: () => ({
+          teamContext: async () => ({
+            team: "auth-security-audit-swarm",
+            teamStatus: "active" as const,
+            leadSessionID: "lead-session",
+            members: [{ name: "hunter", status: "ready", sessionID: "ses-hunter" }],
+            tasks: { pending: 1, done: 2 },
+            board: boardItems,
+          }),
+          events: {
+            on: (name: string, handler: () => void) => {
+              const handlers = eventHandlers.get(name) ?? []
+              handlers.push(handler)
+              eventHandlers.set(name, handlers)
+              return () => {}
+            },
+          },
+        }),
+      },
+      location: { directory: "/project" },
+      data: {
+        location: { default: () => ({ directory: "/project" }) },
+        session: { sync: async () => {} },
+      },
+      theme: {
+        text: {
+          base: RGBA.fromHex("#ffffff"),
+          muted: RGBA.fromHex("#888888"),
+          feedback: {
+            info: { base: RGBA.fromHex("#60a5fa") },
+            success: { base: RGBA.fromHex("#44bb66") },
+            warning: { base: RGBA.fromHex("#ffaa33") },
+            error: { base: RGBA.fromHex("#ee4444") },
+          },
+        },
+      },
+      ui: {
+        panel: {
+          open: (name: string, options?: unknown) => {
+            openedPanels.push({ name, options })
+            return true
+          },
+          close: () => {
+            closePanelCalls += 1
+          },
+        },
+        router: { navigate: async () => {} },
+        slot: (claim: SlotClaim) => {
+          const registration = { claim, disposed: false }
+          registrations.push(registration)
+          return () => {
+            registration.disposed = true
+          }
+        },
+      },
+      renderer,
+    } as unknown as TuiContext
+
+    const latestSidebar = () => registrations.filter((r) => r.claim.append === "sidebar.content").at(-1)!
+    const latestBoardPanel = () => registrations.filter((r) => r.claim.append === "session.panel").at(-1)!
+
+    const dispose = tui.setup(context) as () => void
+    let root: RendererSetup | undefined
+    try {
+      // Prime activeSessionID + initial snapshot
+      const sidebar = await testRender(() => latestSidebar().claim.render({ sessionID: "ses-lead" }), { width: 32, height: 18 })
+      await nextTurn()
+      sidebar.renderer.destroy()
+
+      let panelCloseCalls = 0
+      let panelFullscreenCalls = 0
+      root = await testRender(
+        () =>
+          (latestBoardPanel().claim.render as (p: unknown) => JSX.Element)({
+            name: "board",
+            sessionID: "ses-lead",
+            width: 42,
+            presentation: "panel",
+            focused: true,
+            focus: () => {},
+            close: () => {
+              panelCloseCalls += 1
+            },
+            toggleFullscreen: () => {
+              panelFullscreenCalls += 1
+            },
+          }),
+        { width: 42, height: 18 },
+      )
+      await root.flush()
+
+      const frame = root.captureCharFrame()
+      const lines = frame.split("\n")
+      const row0 = lines[0] ?? ""
+      const row1 = lines[1] ?? ""
+      expect(row0).toContain("[full]")
+      expect(row0).toContain("[close]")
+      expect(row1).not.toContain("full")
+      expect(row1).not.toContain("close")
+
+      const fullCol = row0.indexOf("[full]")
+      const closeCol = row0.indexOf("[close]")
+      await root.mockMouse.click(fullCol + 1, 0)
+      await root.mockMouse.click(closeCol + 1, 0)
+      expect(panelFullscreenCalls).toBe(1)
+      expect(panelCloseCalls).toBe(1)
+
+      // Live update via RPC "board" event re-registers session.panel with new message #16
+      const panelCountBefore = registrations.filter((r) => r.claim.append === "session.panel").length
+      boardItems = [
+        ...boardItems,
+        {
+          seq: 16,
+          from: "verifier",
+          to: "lead",
+          preview: "Finding 16",
+          content: "Live update #16 verified",
+          time: 1_700_000_020_000,
+        },
+      ]
+      eventHandlers.get("board")?.forEach((fn) => fn())
+      await nextTurn()
+      expect(registrations.filter((r) => r.claim.append === "session.panel").length).toBeGreaterThan(panelCountBefore)
+      root.renderer.destroy()
+      root = await testRender(
+        () =>
+          (latestBoardPanel().claim.render as (p: unknown) => JSX.Element)({
+            name: "board",
+            sessionID: "ses-lead",
+            width: 42,
+            presentation: "panel",
+            focused: true,
+            focus: () => {},
+            close: () => {},
+            toggleFullscreen: () => {},
+          }),
+        { width: 42, height: 18 },
+      )
+      await root.flush()
+      expect(root.captureCharFrame()).toContain("Live update #16 verified")
+
+      // Fullscreen mode shows [split] on row 0 and toggles via click
+      root.renderer.destroy()
+      let splitCalls = 0
+      root = await testRender(
+        () =>
+          (latestBoardPanel().claim.render as (p: unknown) => JSX.Element)({
+            name: "board",
+            sessionID: "ses-lead",
+            width: 80,
+            presentation: "fullscreen",
+            focused: true,
+            focus: () => {},
+            close: () => {},
+            toggleFullscreen: () => {
+              splitCalls += 1
+            },
+          }),
+        { width: 80, height: 24 },
+      )
+      await root.flush()
+      const fsRow0 = root.captureCharFrame().split("\n")[0] ?? ""
+      expect(fsRow0).toContain("[split]")
+      expect(fsRow0).toContain("[close]")
+      const splitCol = fsRow0.indexOf("[split]")
+      await root.mockMouse.click(splitCol + 1, 0)
+      expect(splitCalls).toBe(1)
+
+      // Fallback when panel.close / panel.toggleFullscreen are absent
+      root.renderer.destroy()
+      root = await testRender(
+        () =>
+          (latestBoardPanel().claim.render as (p: unknown) => JSX.Element)({
+            name: "board",
+            sessionID: "ses-lead",
+            width: 42,
+            presentation: "panel",
+          }),
+        { width: 42, height: 18 },
+      )
+      await root.flush()
+      const fbRow0 = root.captureCharFrame().split("\n")[0] ?? ""
+      await root.mockMouse.click(fbRow0.indexOf("[full]") + 1, 0)
+      await root.mockMouse.click(fbRow0.indexOf("[close]") + 1, 0)
+      expect(openedPanels).toEqual([{ name: "board", options: { presentation: "fullscreen" } }])
+      expect(closePanelCalls).toBe(1)
+    } finally {
+      root?.renderer.destroy()
+      dispose()
     }
   })
 })

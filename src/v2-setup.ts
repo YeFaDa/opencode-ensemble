@@ -7,6 +7,7 @@ import { deliverPrompt, type V2SessionPort } from "./v2-session"
 import type { V2Context } from "./v2-client"
 import { createV2Client } from "./v2-client"
 import { registerV2Tools } from "./v2-tools"
+import { registerV2Commands, type V2CommandDomain } from "./v2-commands"
 import { wakeLeadIfPending } from "./wake"
 import type { PluginClient, ToolDeps } from "./types"
 import { ProgressTracker } from "./progress"
@@ -44,6 +45,7 @@ export interface V2SetupContext {
     hook(name: string, cb: (event: never) => unknown): Promise<{ dispose(): Promise<void> }>
     transform(cb: (editor: never) => void): Promise<{ dispose(): Promise<void> }>
   }
+  command?: V2CommandDomain
   rpc: {
     register(
       definition: unknown,
@@ -476,6 +478,14 @@ export async function setupEnsemble(
     },
   }
   await registerV2Tools(ctx.tool, deps)
+  if (ctx.command) {
+    await registerV2Commands(ctx.command, {
+      db,
+      registry,
+      directory: ctx.location.directory,
+      sessionPrompt: (input) => ctx.session.prompt(input),
+    })
+  }
 
   // Dashboard mirrors V1: main instance only, skipped when port is 0. It is a
   // process-global listener, so it is started here but not torn down with this
